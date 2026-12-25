@@ -1,0 +1,274 @@
+/// Writes the project: walks the template folder, renders names and contents, copies the rest.
+/// Every write goes through `Place`, which refuses to leave the output folder.
+namespace cutter
+
+/// The output folder and the part of it this run has already checked.
+pub struct Place {
+    /// The real path of the output folder.
+    pub root: str
+    priv checked: Set<str>
+}
+
+pub fn Place.at(root: str) -> Place { Place { root: root.clone(), checked: Set.new() } }
+
+priv fn io_fault(e: std.sys.IoError) -> Fault { fault("$e") }
+
+/// Cleans a rendered path, or fails when it could point outside the folder it belongs to.
+pub fn safe_path(rendered: str) -> str fails { Fault } {
+    if rendered.starts_with("/") { fail fault("refusing the absolute path '$rendered'") }
+    if rendered.contains("\0") { fail fault("refusing a path with a zero byte") }
+    let out: str = ""
+    for part in rendered.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { fail fault("refusing the path '$rendered', which leaves the output folder") }
+        if !out.is_empty() { out.push("/") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn full(p: Place, path: str) -> str { if path.is_empty() { p.root.clone() } else { std.path.join(p.root, path) } }
+
+/// What stands at `path`, without following a link.
+priv fn kind_at(p: Place, path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { Fault } {
+    let target = full(p, path)
+    try {
+        if !std.sys.Fs.exists(target)? { return .None }
+        .Some(std.sys.Fs.stat(target)?.kind)
+    } catch {
+        std.sys.IoError { kind, path: at } => fail io_fault(std.sys.IoError { kind, path: at })
+    }
+}
+
+/// Checks that each folder above `path` is a real folder, not a link that may lead elsewhere.
+priv fn check_parents(mut p: Place, path: str) needs { std.sys.Fs } fails { Fault } {
+    let b: [u8] = path
+    for i in 0..b.len() {
+        if b[i] != '/' { continue }
+        let dir = path[0..i].clone()
+        if p.checked.contains(dir) { continue }
+        let .Some(kind) = kind_at(p, dir)? else { fail fault("the folder '$dir' does not exist") }
+        if kind is .Symlink { fail fault("refusing to write through the link '$dir'") }
+        if !(kind is .Dir) { fail fault("'$dir' is not a folder") }
+        let _ = p.checked.insert(move dir)
+    }
+}
+
+/// Makes the folder `path` and those above it, and answers whether it is new.
+pub fn Place.make_dir(mut p: Place, path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    let made = false
+    let b: [u8] = path
+    for i in 1..=b.len() {
+        if i < b.len() && b[i] != '/' { continue }
+        let dir = path[0..i].clone()
+        made = false
+        if p.checked.contains(dir) { continue }
+        if kind_at(p, dir)? is .Some(kind) {
+            if kind is .Symlink { fail fault("refusing to write through the link '$dir'") }
+            if !(kind is .Dir) { fail fault("'$dir' is not a folder") }
+        } else {
+            std.sys.Fs.create_dir_mode(full(p, dir), 511) catch { std.sys.IoError { kind, path: at } => fail io_fault(std.sys.IoError { kind, path: at }) }
+            made = true
+        }
+        let _ = p.checked.insert(move dir)
+    }
+    made
+}
+
+/// Refuses a file name that is taken by a link or a folder.
+priv fn check_file(mut p: Place, path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    check_parents(mut p, path)?
+    let .Some(kind) = kind_at(p, path)? else { return false }
+    if kind is .Symlink { fail fault("refusing to write through the link '$path'") }
+    if !(kind is .File) { fail fault("'$path' exists and is not a file") }
+    true
+}
+
+/// Writes `data` to `path` with the permission bits of the template file.
+priv fn write_file(mut p: Place, path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { Fault } {
+    let there = check_file(mut p, path)?
+    try {
+        let fd = std.sys.Fs.open(full(p, path), if there { .Truncate } else { .CreateNew })?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.set_file_mode(fd, mode & 511)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail fault("cannot write '$path': $kind")
+    }
+}
+
+priv fn copy_file(mut p: Place, from: str, path: str) needs { std.sys.Fs } fails { Fault } {
+    let _ = check_file(mut p, path)?
+    let _ = std.sys.Fs.copy_file(from, full(p, path)) catch { std.sys.IoError { kind, .. } => fail fault("cannot write '$path': $kind") }
+}
+
+/// One entry of the template, with links already followed.
+priv struct Entry {
+    priv name: str
+    priv real: str
+    priv dir: bool
+    priv link: bool
+    priv mode: u32
+}
+
+/// Lists a template folder by name. Links must stay inside `root`.
+priv fn entries(root: str, dir: str) -> Vec<Entry> needs { std.sys.Fs } fails { Fault } {
+    let list = std.sys.Fs.list_lossless(dir) catch { std.sys.IoError { kind, path } => fail io_fault(std.sys.IoError { kind, path }) }
+    if list.invalid.len() > 0 { fail fault("'$dir' holds a file name that is not UTF-8") }
+    let out: Vec<Entry> = []
+    for e in list.entries {
+        let path = std.path.join(dir, e.name)
+        let link = e.kind is .Symlink
+        if link {
+            let .Some(real) = inside(root, path)? else { fail fault("the link '$path' leads nowhere") }
+            path = real
+        }
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, path: at } => fail io_fault(std.sys.IoError { kind, path: at }) }
+        if !(st.kind is .File) && !(st.kind is .Dir) { fail fault("'$path' is neither a file nor a folder") }
+        out.push(Entry { name: e.name.clone(), real: path, dir: st.kind is .Dir, link, mode: st.mode.to_u32() })
+    }
+    out
+}
+
+/// What the writing of one project needs to know.
+pub struct Job {
+    pub env: Env
+    pub place: Place
+    /// The real path of the template folder, `.../{{cookiecutter.name}}`.
+    pub source: str
+    /// The project folder, inside the output folder.
+    pub project: str
+    pub copy_only: Vec<str>
+    /// `_new_lines` of the template, when set.
+    pub ending: Option<str>
+    pub overwrite: bool
+    pub skip: bool
+}
+
+priv fn join_paths(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    "$a/$b"
+}
+
+priv fn only_copied(j: Job, path: str) -> bool fails { Fault } {
+    for pattern in j.copy_only {
+        if name_matches(path, pattern)? { return true }
+    }
+    false
+}
+
+/// Renders the template path `path` into a place in the project.
+priv fn target(mut j: Job, path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let name = render(path, mut j.env) catch { Fault { msg, .. } => fail fault("cannot render the name '$path': $msg") }
+    join_paths(j.project, safe_path(name)?)
+}
+
+/// Copies a folder as it is, names included.
+priv fn copy_tree(mut j: Job, from: str, to: str, depth: u64) needs { std.sys.Fs } fails { Fault } {
+    if depth > 100 { fail fault("'$from' nests too deeply") }
+    let _ = j.place.make_dir(to)?
+    for e in entries(j.env.root, from)? {
+        let next = join_paths(to, e.name)
+        if e.dir {
+            copy_tree(mut j, e.real, next, depth + 1)?
+        } else {
+            copy_file(mut j.place, e.real, next)?
+        }
+    }
+}
+
+priv fn copy_dir(mut j: Job, from: str, path: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let to = target(mut j, path)?
+    if to == j.project { fail fault("the folder '$path' has no name once rendered") }
+    if kind_at(j.place, to)? is .Some(_) {
+        check_parents(mut j.place, to)?
+        std.sys.Fs.remove_tree(full(j.place, to)) catch { std.sys.IoError { kind, path: at } => fail io_fault(std.sys.IoError { kind, path: at }) }
+        // Folders below `to` are gone, so what was checked no longer holds.
+        j.place.checked = Set.new()
+    }
+    copy_tree(mut j, from, to, 0)?
+}
+
+priv fn render_file(mut j: Job, e: Entry, path: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let to = target(mut j, path)?
+    if to == j.project { return }
+    if kind_at(j.place, to)? is .Some(kind) {
+        // An empty name leaves only the folder above it: the way templates leave a file out.
+        if kind is .Dir { return }
+        if j.skip { return }
+    }
+    if binary_name(e.name) {
+        copy_file(mut j.place, e.real, to)?
+        return
+    }
+    let data = std.sys.Fs.read(e.real) catch { std.sys.IoError { kind, path: at } => fail io_fault(std.sys.IoError { kind, path: at }) }
+    if binary_data(data) {
+        write_file(mut j.place, to, data, e.mode)?
+        return
+    }
+    if !std.bytes.is_valid_utf8(data) {
+        if has_tags(std.text.from_utf8_lossy(data)) { fail fault("'$path' is not UTF-8 text, so it cannot be rendered; list it in _copy_without_render to copy it") }
+        write_file(mut j.place, to, data, e.mode)?
+        return
+    }
+    let ending = line_ending(data)
+    if j.ending is .Some(set) { ending = set.clone() }
+    let src = std.bytes.to_str(data) catch { std.Malformed { .. } => fail fault("'$path' is not UTF-8 text") }
+    let out: str = std.text.with_capacity(src.len() + 64)
+    run_text(src, mut j.env, mut out) catch {
+        Fault { msg, line } => fail fault(if line == 0 { "$path: $msg" } else { "$path:$line: $msg" })
+    }
+    if ending != "\n" { out = out.replace("\n", ending) }
+    write_file(mut j.place, to, out, e.mode)?
+}
+
+/// Writes the folder `path` of the template: first the folders, then the files, then what the
+/// folders hold.
+pub fn write_folder(mut j: Job, dir: str, path: str, depth: u64) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if depth > 100 { fail fault("'$path' nests too deeply") }
+    let all = entries(j.env.root, dir)?
+    let copied: Vec<bool> = []
+    for e in all {
+        let at = join_paths(path, e.name)
+        let copy = only_copied(j, at)?
+        if copy && e.dir { copy_dir(mut j, e.real, at)? }
+        copied.push(copy)
+    }
+    for i in 0..all.len() {
+        if !all[i].dir || copied[i] { continue }
+        let at = join_paths(path, all[i].name)
+        let to = target(mut j, at)?
+        if !j.overwrite && kind_at(j.place, to)? is .Some(_) { fail fault("the folder '$to' already exists (from '$at')") }
+        let _ = j.place.make_dir(to)?
+    }
+    for i in 0..all.len() {
+        if all[i].dir { continue }
+        let at = join_paths(path, all[i].name)
+        if copied[i] {
+            let to = target(mut j, at)?
+            copy_file(mut j.place, all[i].real, to)?
+        } else {
+            render_file(mut j, all[i], at)?
+        }
+    }
+    for i in 0..all.len() {
+        // Like the original, a linked folder is made but not entered.
+        if !all[i].dir || copied[i] || all[i].link { continue }
+        write_folder(mut j, all[i].real, join_paths(path, all[i].name), depth + 1)?
+    }
+}
+
+/// The folder in `repo` whose name is the project's template.
+pub fn find_source(repo: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let found: str = ""
+    let list = std.sys.Fs.list(repo) catch { std.sys.IoError { kind, path } => fail io_fault(std.sys.IoError { kind, path }) }
+    for e in list {
+        if !e.name.contains("cookiecutter") || !e.name.contains("{{") || !e.name.contains("}}") { continue }
+        if !found.is_empty() { fail fault("'$repo' holds two project folders, '$found' and '${e.name}'") }
+        if !(e.kind is .Dir) { fail fault("'${e.name}' is not a folder") }
+        found = e.name.clone()
+    }
+    if found.is_empty() { fail fault("'$repo' has no project folder with a name like {{cookiecutter.project_name}}") }
+    found
+}

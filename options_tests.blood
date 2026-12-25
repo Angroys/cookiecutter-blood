@@ -1,0 +1,52 @@
+namespace cutter
+
+priv fn refused(args: Vec<str>) -> str {
+    let _ = read_options(args) catch { Fault { msg, .. } => return msg }
+    ""
+}
+
+test "options are read" {
+    let o = read_options(["-fs", "--output-dir=out", "tpl", "a=b=c", "--accept-hooks", "ask", "--no-input"]) catch { Fault { .. } => Options {} }
+    assert o.overwrite && o.skip && o.no_input && o.hooks == Consent.Ask
+    assert o.output == "out" && o.template == "tpl"
+    assert o.extra[0].key == "a" && o.extra[0].value == "b=c"
+}
+
+test "hooks are off unless asked for" {
+    let o = read_options(["tpl"]) catch { Fault { .. } => Options { hooks: .Yes } }
+    assert o.hooks == Consent.No
+}
+
+test "wrong and missing options are refused" {
+    assert refused(["--nope", "t"]) == "unknown option '--nope'"
+    assert refused(["t", "word"]) == "'word' does not have the form key=value"
+    assert refused(["t", "--accept-hooks", "maybe"]) == "--accept-hooks takes yes, ask or no"
+    assert refused(["t", "-o"]) == "the option '-o' needs a value"
+    assert refused(["t", "--replay"]) == "the option '--replay' of Cookiecutter is not supported"
+}
+
+test "paths that leave the output folder are refused" {
+    for path in ["../a", "a/../../b", "/etc", "..", "a\0b"] {
+        let got = safe_path(path) catch { Fault { .. } => "refused" }
+        assert got == "refused"
+    }
+    let got = safe_path("a//./b/") catch { Fault { .. } => "refused" }
+    assert got == "a/b"
+}
+
+priv fn matches(name: str, pattern: str) -> bool { name_matches(name, pattern) catch { Fault { .. } => false } }
+
+test "copy patterns match as in Python" {
+    assert matches("a/b/c.html", "*.html") && matches("a/b", "a/*") && matches("xay", "x[a-c]y") && matches("xzy", "x[!a-c]y")
+    assert !matches("a.htm", "*.html") && !matches("ab", "a") && matches("é", "?") && matches("[a", "[a")
+}
+
+test "binary files are told from text" {
+    assert binary_name("logo.PNG") && !binary_name("a.txt") && !binary_name(".png")
+    assert binary_data([137, 80, 78, 71, 13, 10, 26, 10, 0]) && binary_data([0, 0, 0, 1])
+    assert !binary_data("plain\ttext é\r\n") && !binary_data([])
+}
+
+test "line endings follow the first read" {
+    assert line_ending("a\r\nb\r\n") == "\r\n" && line_ending("a\nb\r\n") == "\n" && line_ending("a\rb\n") == "\r" && line_ending("") == "\n"
+}

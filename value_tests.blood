@@ -1,0 +1,34 @@
+namespace cutter
+
+priv fn shown(json: str) -> str fails { Fault, std.json.Bad } {
+    from_json(std.json.Value.parse(json)?)?.text()?
+}
+
+test "values print as Python prints them" {
+    assert shown("[1, true, null, \"a\", \"it's\", 1.50]")? == "[1, True, None, 'a', \"it's\", 1.5]"
+    assert shown("\"plain\"")? == "plain"
+    assert shown("[\"q'\\\"\", \"é\\n\"]")? == "['q\\'\"', 'é\\n']"
+}
+
+test "numbers that Python would round are refused" {
+    assert float_text("1.50") == .Some("1.5")
+    assert float_text("2.0") == .Some("2.0")
+    assert float_text("0.0001") == .Some("0.0001")
+    assert float_text("0.00001") is .None
+    assert float_text("1e5") is .None
+    assert float_text("0.12345678901234567") is .None
+}
+
+test "json output sorts keys and escapes like Python" {
+    let v = from_json(std.json.Value.parse("{\"b\": [1, {}], \"a\": \"é😀\"}")?)?
+    let out: str = ""
+    to_json(v, .Some(4), 0, mut out)?
+    assert out == "{\n    \"a\": \"\\u00e9\\ud83d\\ude00\",\n    \"b\": [\n        1,\n        {}\n    ]\n}"
+}
+
+test "a repeated key keeps its place and its last value" {
+    let v = from_json(std.json.Value.parse("{\"a\": 1, \"b\": 2, \"a\": 3}")?)?
+    let out: str = ""
+    to_json(v, .None, 0, mut out)?
+    assert out == "{\"a\": 3, \"b\": 2}"
+}

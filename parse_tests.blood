@@ -1,0 +1,38 @@
+namespace cutter
+
+priv fn refusal(src: str) -> str {
+    try {
+        let _ = parse(src, Trim {})?
+        ""
+    } catch {
+        Fault { msg, line } => "$line: $msg"
+    }
+}
+
+test "common tags parse" {
+    for src in ["{% if a and not b %}x{% elif c is defined %}y{% else %}z{% endif %}", "{% for k, v in d.items() if v %}{{ loop.index }}{% else %}-{% endfor %}", "{% set a = 1, 2 %}{% set b %}x{% endset %}", "{{ a.b['c'][1:]|replace('x', 'y')|default('z', true) }}", "{% include 'a.txt' ignore missing %}", "{% now 'utc', '%Y' %}"] {
+        assert refusal(src) == ""
+    }
+}
+
+test "what is missing is refused by name and line" {
+    assert refusal("a\n{% macro f() %}{% endmacro %}") == "2: the tag 'macro' is not supported"
+    assert refusal("{% if false %}\n{{ a|tojson }}{% endif %}") == "2: the filter 'tojson' is not supported"
+    assert refusal("{{ a is sameas b }}") == "1: the test 'sameas' is not supported"
+    assert refusal("{{ a.format(1) }}") == "1: the method 'format' is not supported"
+    assert refusal("{{ uuid4() }}") == "1: the function 'uuid4' is not supported"
+    assert refusal("{{ a[::2] }}") == "1: slices with a step are not supported"
+    assert refusal("{{ a / 2 }}") == "1: the operator '/' is not supported; use '//'"
+}
+
+test "broken blocks are refused" {
+    assert refusal("\n{% if a %}x") == "2: a block is never closed: expected 'endif'"
+    assert refusal("{% endif %}") == "1: 'endif' does not belong here"
+    assert refusal("{{ }}") == "1: unexpected the end of the tag"
+    assert refusal("{{ a b }}") == "1: expected the end of the tag, found 'b'"
+}
+
+test "deep nesting is refused instead of overflowing the stack" {
+    let src = "{{ ${std.text.repeat("(", 5000)}1${std.text.repeat(")", 5000)} }}"
+    assert refusal(src) == "1: the template nests too deeply"
+}

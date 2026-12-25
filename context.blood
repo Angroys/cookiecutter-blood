@@ -1,0 +1,262 @@
+/// Builds the variables: defaults from `cookiecutter.json`, overrides from the command line,
+/// answers from the user.
+namespace cutter
+
+/// An ordered set of named values.
+pub struct Fields {
+    pub keys: Vec<str>
+    pub values: Vec<Value>
+}
+
+pub fn Fields.get_view(f: Fields, key: str) -> Option<view Value> {
+    for i in 0..f.keys.len() {
+        if f.keys[i] == key { return .Some(f.values[i]) }
+    }
+    .None
+}
+
+pub fn Fields.put(mut f: Fields, key: str, move value: Value) { dict_put(mut f.keys, mut f.values, key, move value) }
+
+pub fn Fields.as_dict(f: Fields) -> Value { Value.Dict { keys: f.keys.clone(), values: f.values.clone(), raw: true } }
+
+/// Reads the text of a `cookiecutter.json`.
+pub fn read_fields(text: str, path: str) -> Fields fails { Fault } {
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { at, expected, .. } => fail fault("$path is not valid JSON: expected $expected at byte $at") }
+    let v = from_json(doc)?
+    let .Dict { keys, values, .. } = v else { fail fault("$path must hold a JSON object") }
+    Fields { keys: keys.clone(), values: values.clone() }
+}
+
+/// Reads yes or no the way Cookiecutter does.
+pub fn yes_no(answer: str) -> Option<bool> {
+    let a = std.text.ascii_lower_str(strip_text(answer, .None, true, true))
+    for x in ["1", "true", "t", "yes", "y", "on"] {
+        if a == x { return .Some(true) }
+    }
+    for x in ["0", "false", "f", "no", "n", "off"] {
+        if a == x { return .Some(false) }
+    }
+    .None
+}
+
+/// Applies one `key=value` from the command line. A name the template lacks is ignored.
+pub fn override_field(mut f: Fields, key: str, given: str) fails { Fault } {
+    for i in 0..f.keys.len() {
+        if f.keys[i] != key { continue }
+        let old = f.values[i].clone()
+        if old is .Seq { items, .. } {
+            let kept: Vec<Value> = [text_value(given)]
+            let found = false
+            for x in items {
+                if !found && x.same(kept[0])? { found = true } else { kept.push(x.clone()) }
+            }
+            if !found { fail fault("'$given' is not one of the choices for '$key'") }
+            f.values[i] = list_value(move kept)
+        } else if old is .Bool { .. } {
+            let .Some(on) = yes_no(given) else { fail fault("'$given' is not yes or no, which '$key' needs") }
+            f.values[i] = Value.Bool(on)
+        } else {
+            f.values[i] = text_value(given)
+        }
+    }
+}
+
+/// Renders a default. Numbers become text, as in Cookiecutter; `null` and booleans stay.
+priv fn render_value(raw: Value, mut env: Env) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    match raw {
+        .Str { s } => Value.Str(render(s, mut env)?)
+        .Int { .. } | .Float { .. } => Value.Str(raw.text()?)
+        .Seq { items, .. } => {
+            let out: Vec<Value> = []
+            for x in items { out.push(render_value(x, mut env)?) }
+            list_value(move out)
+        }
+        .Dict { keys, values, .. } => {
+            let names: Vec<str> = []
+            let held: Vec<Value> = []
+            for i in 0..keys.len() {
+                let name = render(keys[i], mut env)?
+                dict_put(mut names, mut held, name, render_value(values[i], mut env)?)
+            }
+            Value.Dict { keys: move names, values: move held, raw: false }
+        }
+        _ => raw.clone()
+    }
+}
+
+/// Reads answers from standard input, a line at a time.
+pub struct Answers {
+    priv held: std.bytes.Bytes
+    priv at: u64 = 0
+}
+
+pub fn Answers.new() -> Answers { Answers { held: std.bytes.Bytes.new() } }
+
+/// Prints `question` and reads one line, without its line ending.
+pub fn Answers.ask(mut a: Answers, question: str) -> str needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out(question) catch { std.sys.IoError { .. } => fail fault("cannot write to the terminal") }
+    let from = a.at
+    let scan = from
+    loop {
+        while scan < a.held.len() && a.held.byte(scan) != '\n' { scan += 1 }
+        if scan < a.held.len() { break }
+        let got = std.sys.Stdio.read_in(mut a.held) catch { std.sys.IoError { .. } => fail fault("cannot read the answer") }
+        if got == 0 {
+            if scan == from { fail fault("the input ended before every question was answered") }
+            break
+        }
+    }
+    let line = a.held.to_str_range(from, scan) catch { std.Malformed { .. } => fail fault("the answer is not UTF-8 text") }
+    a.at = std.num.min(scan + 1, a.held.len())
+    if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => fail fault("cannot write to the terminal") }
+}
+
+/// The question for `key`: its entry in `__prompts__`, or its name.
+priv fn question(prompts: Value, key: str) -> str {
+    if prompts.entry(key) is .Some(p) {
+        if p is .Str { s } {
+            if !s.is_empty() { return s.clone() }
+        }
+    }
+    key.clone()
+}
+
+/// Shows a numbered list and answers the index picked.
+pub fn ask_choice(mut a: Answers, options: Vec<Value>, prompts: Value, key: str, prefix: str) -> u64 needs { std.sys.Stdio } fails { Fault } {
+    let head: str = "Select $key"
+    let labels: Vec<str> = []
+    for o in options { labels.push(o.text()?) }
+    if prompts.entry(key) is .Some(p) {
+        if p is .Str { s } { head = s.clone() }
+        if p.entry("__prompt__") is .Some(q) { head = q.text()? }
+        for i in 0..labels.len() {
+            if p.entry(labels[i]) is .Some(label) { labels[i] = label.text()? }
+        }
+    }
+    let text = "$prefix$head\n"
+    let picks: Vec<str> = []
+    for i in 0..labels.len() {
+        text.push("    ${i + 1} - ${labels[i]}\n")
+        picks.push("${i + 1}")
+    }
+    text.push("    Choose from [${std.text.join(picks, "/")}] (1): ")
+    loop {
+        let answer = strip_text(a.ask(text)?, .None, true, true)
+        if answer.is_empty() { return 0 }
+        for i in 0..picks.len() {
+            if picks[i] == answer { return i }
+        }
+        say("Please select one of the available options\n")?
+    }
+}
+
+/// What the variables are read from.
+pub struct Sources {
+    pub ask: bool
+    pub trim: Trim
+}
+
+/// Works out every variable of `fields` in order. Later defaults can use earlier answers.
+pub fn settle(fields: Fields, how: Sources, mut answers: Answers) -> Fields needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let prompts = Value.None
+    if fields.get_view("__prompts__") is .Some(p) { prompts = p.to_owned() }
+    let total: u64 = 0
+    for k in fields.keys {
+        if !k.starts_with("_") { total += 1 }
+    }
+    let done = Fields { keys: [], values: [] }
+    let count: u64 = 0
+    for pass in 0u64..2 {
+        for i in 0..fields.keys.len() {
+            let key = fields.keys[i].clone()
+            let raw = fields.values[i].clone()
+            if key == "__prompts__" { continue }
+            let hidden = key.starts_with("_")
+            let fixed = hidden && !key.starts_with("__")
+            let is_dict = raw is .Dict { .. }
+            if pass == 0 && fixed {
+                done.put(key, move raw)
+                continue
+            }
+            if fixed || (pass == 1 && !is_dict) || (pass == 0 && is_dict && !hidden) { continue }
+            let vars: Vec<Var> = [Var { name: "cookiecutter", value: done.as_dict() }]
+            let env = Env { vars: move vars, trim: how.trim }
+            let made = render_value(raw, mut env) catch { Fault { msg, .. } => fail fault("cannot render the variable '$key': $msg") }
+            if !hidden {
+                count += 1
+                let prefix = "  [$count/$total] "
+                if raw is .Seq { .. } {
+                    let .Seq { items, .. } = made.clone() else { continue }
+                    if items.is_empty() { fail fault("the list of choices for '$key' is empty") }
+                    let pick: u64 = if how.ask { ask_choice(mut answers, items, prompts, key, prefix)? } else { 0 }
+                    made = items[pick].clone()
+                } else if how.ask {
+                    made = ask_value(mut answers, "$prefix${question(prompts, key)}", made)?
+                }
+            }
+            done.put(key, move made)
+        }
+    }
+    let out = Fields { keys: [], values: [] }
+    for k in fields.keys {
+        if done.get_view(k) is .Some(v) { out.put(k, v.to_owned()) }
+    }
+    out
+}
+
+/// Asks for one text, yes or no, or JSON object; an empty answer keeps `fallback`.
+priv fn ask_value(mut answers: Answers, head: str, fallback: Value) -> Value needs { std.sys.Stdio } fails { Fault } {
+    let shown = match fallback {
+        .Bool { on } => "$head [y/n] (${if on { "y" } else { "n" }}): "
+        .Dict { .. } => "$head (default): "
+        .None => "$head: "
+        _ => "$head (${fallback.text()?}): "
+    }
+    loop {
+        let answer = answers.ask(shown)?
+        if answer.is_empty() {
+            // `null` has no default to fall back on, so the question comes again.
+            if fallback is .None { continue }
+            return fallback.clone()
+        }
+        if fallback is .Bool { .. } {
+            if yes_no(answer) is .Some(on) { return Value.Bool(on) }
+            say("Please enter Y or N\n")?
+        } else if fallback is .Dict { .. } {
+            let made: Option<Fields> = try { .Some(read_fields(answer, "the answer")?) } catch { Fault { .. } => .None }
+            if made is .Some(f) { return f.as_dict() }
+            say("Please enter a valid JSON object\n")?
+        } else {
+            return Value.Str(strip_text(answer, .None, true, true))
+        }
+    }
+}
+
+/// The settings of `_jinja2_env_vars` and `_extensions`; any this program lacks is refused.
+pub fn template_settings(fields: Fields) -> Trim fails { Fault } {
+    let trim = Trim {}
+    if fields.get_view("_jinja2_env_vars") is .Some(v) {
+        let .Dict { keys, values, .. } = v else { fail fault("_jinja2_env_vars must be an object") }
+        for i in 0..keys.len() {
+            if keys[i] == "trim_blocks" {
+                trim.blocks = values[i].truth()?
+            } else if keys[i] == "lstrip_blocks" {
+                trim.lstrip = values[i].truth()?
+            } else {
+                fail fault("the Jinja2 setting '${keys[i]}' is not supported")
+            }
+        }
+    }
+    if fields.get_view("_extensions") is .Some(v) {
+        for x in v.elements()? {
+            let name = x.text()?
+            let builtin = name == "jinja2_time.TimeExtension" || name == "cookiecutter.extensions.JsonifyExtension" || name == "cookiecutter.extensions.SlugifyExtension" || name == "cookiecutter.extensions.TimeExtension"
+            if !builtin { fail fault("the Jinja2 extension '$name' is not supported") }
+        }
+    }
+    trim
+}

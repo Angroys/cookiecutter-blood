@@ -1,0 +1,127 @@
+/// Whole runs in a temporary folder.
+namespace cutter
+
+priv fn write_to(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(root, path)
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? root)?
+    std.sys.write_text(full, text)?
+}
+
+/// Runs the program on `root/t` into `root/out`; answers "" or the refusal.
+priv fn go(root: str, args: Vec<str>) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let all: Vec<str> = ["--no-input", "-o", std.path.join(root, "out"), std.path.join(root, "t")]
+    for a in args { all.push(a.clone()) }
+    try {
+        create(read_options(all)?)?
+        ""
+    } catch {
+        Fault { msg, .. } => msg
+    }
+}
+
+priv fn read(root: str, path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(std.path.join(root, path)) catch { _ => "(nothing)" }
+}
+
+priv fn link(target: str, at: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/ln")
+    cmd.args.push("-s")
+    cmd.args.push(target.clone())
+    cmd.args.push(at.clone())
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+test "a project is rendered, copied and filled" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cutter")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.r#test.TempDir.path(dir)
+        write_to(r, "t/cookiecutter.json", "{\"name\": \"My App\", \"slug\": \"{{ cookiecutter.name|slugify }}\", \"lic\": [\"MIT\", \"BSD\"], \"n\": 3, \"_copy_without_render\": [\"*.tpl\"]}")?
+        write_to(r, "t/{{cookiecutter.slug}}/{{cookiecutter.lic}}.txt", "{{ cookiecutter.name }}\r\n{{ cookiecutter.n }}\r\n")?
+        write_to(r, "t/{{cookiecutter.slug}}/raw.tpl", "{{ untouched }}")?
+        write_to(r, "t/{{cookiecutter.slug}}/{% if cookiecutter.lic == 'BSD' %}bsd{% endif %}", "x")?
+        assert go(r, []) == ""
+        assert read(r, "out/my-app/MIT.txt") == "My App\r\n3\r\n"
+        assert read(r, "out/my-app/raw.tpl") == "{{ untouched }}"
+        assert read(r, "out/my-app/bsd") == "(nothing)"
+        assert go(r, []).contains("already exists")
+        assert go(r, ["name=Q", "lic=BSD"]) == ""
+        assert read(r, "out/q/BSD.txt") == "Q\r\n3\r\n" && read(r, "out/q/bsd") == "x"
+        assert go(r, ["lic=GPL"]) == "'GPL' is not one of the choices for 'lic'"
+    }
+}
+
+test "nothing is written outside the output folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cutter")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.r#test.TempDir.path(dir)
+        write_to(r, "t/cookiecutter.json", "{\"slug\": \"s\", \"p\": \"f\"}")?
+        write_to(r, "t/{{cookiecutter.slug}}/d/{{cookiecutter.p}}", "x")?
+        write_to(r, "t/{{cookiecutter.slug}}/{{cookiecutter.p}}2", "x")?
+        assert go(r, ["slug=../evil"]).contains("leaves the output folder")
+        assert go(r, ["p=../../../evil"]).contains("leaves the output folder")
+        assert go(r, ["p=$r/evil"]) == "the folder 's/$r' does not exist" || !std.sys.Fs.exists(std.path.join(r, "evil"))?
+        assert !std.sys.Fs.exists(std.path.join(r, "evil"))? && !std.sys.Fs.exists(std.path.join(r, "evil2"))?
+        // A failed run removes the project it began.
+        assert !std.sys.Fs.exists(std.path.join(r, "out/s"))?
+        // A link inside an existing project is not followed.
+        std.sys.Fs.make_dir_all(std.path.join(r, "out/s"))?
+        std.sys.Fs.make_dir_all(std.path.join(r, "victim"))?
+        link(std.path.join(r, "victim"), std.path.join(r, "out/s/d"))?
+        assert go(r, ["-f"]).contains("through the link")
+        assert read(r, "victim/f") == "(nothing)"
+    }
+}
+
+test "links that leave the template are refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cutter")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.r#test.TempDir.path(dir)
+        write_to(r, "secret", "s")?
+        write_to(r, "t/cookiecutter.json", "{\"slug\": \"s\"}")?
+        write_to(r, "t/{{cookiecutter.slug}}/a", "x")?
+        link(std.path.join(r, "secret"), std.path.join(r, "t/{{cookiecutter.slug}}/b"))?
+        assert go(r, []).contains("leads outside the template")
+        assert !std.sys.Fs.exists(std.path.join(r, "out/s"))?
+    }
+}
+
+test "hooks run only when accepted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cutter")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.r#test.TempDir.path(dir)
+        write_to(r, "t/cookiecutter.json", "{\"slug\": \"s\", \"code\": \"0\"}")?
+        write_to(r, "t/{{cookiecutter.slug}}/a", "x")?
+        write_to(r, "t/hooks/post_gen_project.sh", "#!/bin/sh\nprintf '{{ cookiecutter.slug }}' > hooked\nexit {{ cookiecutter.code }}\n")?
+        assert go(r, []) == "" && read(r, "out/s/hooked") == "(nothing)"
+        assert go(r, ["-f", "--accept-hooks=yes"]) == "" && read(r, "out/s/hooked") == "s"
+        assert go(r, ["slug=z", "code=3", "--accept-hooks=yes"]).contains("the hook script failed")
+        assert !std.sys.Fs.exists(std.path.join(r, "out/z"))?
+    }
+}
+
+/// Answers `input` to the questions for `json`, and shows the chosen values.
+priv fn answered(json: str, input: str) -> str {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let answers = Answers.new()
+        try {
+            let got = settle(read_fields(json, "j")?, Sources { ask: true, trim: Trim {} }, mut answers)?
+            let out: str = ""
+            to_json(got.as_dict(), .None, 0, mut out)?
+            out
+        } catch {
+            Fault { msg, .. } => "!$msg"
+        }
+    }
+}
+
+test "answers replace defaults and later defaults see them" {
+    let json = "{\"a\": \"x\", \"b\": \"{{ cookiecutter.a }}!\", \"c\": [\"p\", \"q\"], \"d\": true}"
+    assert answered(json, "\n\n\n\n") == "{\"a\": \"x\", \"b\": \"x!\", \"c\": \"p\", \"d\": true}"
+    assert answered(json, " new \n\n9\n2\nmaybe\nno\n") == "{\"a\": \"new\", \"b\": \"new!\", \"c\": \"q\", \"d\": false}"
+    assert answered(json, "x\n") == "!the input ended before every question was answered"
+}

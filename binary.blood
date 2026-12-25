@@ -1,0 +1,104 @@
+/// Tells binary files from text, close to what Cookiecutter's `binaryornot` answers. The two lists
+/// come from that package (see LICENSE).
+namespace cutter
+
+priv const EXTENSIONS: str = " 3ds blend dae fbx glb stl usdz 7z bz2 cab gz jar lz lz4 lzma rar tar xz z zip zst aac aif aiff alac ape flac m4a mid midi mp3 ogg opus wav wma dwg dwf dxb step stp class dll o pyc pyo so wasm accdb db dbf mdb sqlite sqlite3 dmg img iso qcow2 vdi vhd vmdk doc docx epub mobi odt pages pdf ppt pptx xls xlsx com exe msi bin fw rom eot otf ttc ttf woff woff2 gba n64 nds nes pak sav sfc smc shp shx avif bmp cr2 cr3 dng gif heic heif ico jfif jp2 jpeg jpg jxl nef orf png psd raw tif tiff webp xcf arrow avro fit fits hdf5 mat npy npz parquet pcap pcapng avi flv m4v mkv mov mp4 mpeg mpg ogv webm wmv "
+
+/// How known binary formats start, in hexadecimal.
+priv const SIGNATURES: str = "89504e470d0a1a0a ffd8ffe0 ffd8ffe1 474946383761 474946383961 424d 4d4d002a 49492a00 00000100 255044462d312e 53514c69746520666f726d6174203300 504b0304 1f8b08 fd377a585a00 7f454c46 feedface cefaedfe feedfacf cffaedfe 4d5a cafebabe 52494646 4f676753 664c6143 0061736d 774f4646 4f54544f 0001000000 0000000142756431 774f4632 524946460000000057454250 0000001866747970 494433 425a68 377abcaf271c d0cf11e0a1b11ae1 28b52ffd 526172211a07 1a45dfa3 4d546864 38425053 0000001c6674797068656963 50415231 6465780a 4243c0de 5041434b 62706c697374 213c617263683e0a 04224d18 4152524f5731 4f626a01 5d0000 a1b2c3d4 ff060000734e61507059 feedfeed 303730373031"
+
+/// The last extension of a file name, without its dot. A leading dot starts no extension.
+pub fn extension(name: str) -> str {
+    let base = if (try name.rfind("/")).ok() is .Some(at) { name[at + 1..].clone() } else { name.clone() }
+    let dot = base.rfind(".") catch { _ => return "" }
+    if dot == 0 || dot + 1 == base.len() { return "" }
+    base[dot + 1..].clone()
+}
+
+pub fn binary_name(name: str) -> bool {
+    let ext = extension(name)
+    if ext.is_empty() || ext.contains(" ") { return false }
+    EXTENSIONS.contains(" ${std.text.ascii_lower_str(ext)} ")
+}
+
+priv fn nibble(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'a' + 10 } }
+
+priv fn known_start(data: [u8]) -> bool {
+    let s: [u8] = SIGNATURES
+    let from: u64 = 0
+    while from < s.len() {
+        let to = from
+        let same = true
+        while to < s.len() && s[to] != ' ' {
+            let i = (to - from) / 2
+            if i >= data.len() || data[i] != nibble(s[to]) * 16 + nibble(s[to + 1]) { same = false }
+            to += 2
+        }
+        if same { return true }
+        from = to + 1
+    }
+    false
+}
+
+/// Whether the first bytes of a file look binary.
+pub fn binary_data(data: [u8]) -> bool {
+    if data.len() == 0 { return false }
+    let n = std.num.min(data.len(), 512)
+    let head = data[0..n]
+    if known_start(head) { return true }
+    let nulls: u64 = 0
+    let controls: u64 = 0
+    for c in head {
+        if c == 0 { nulls += 1 }
+        if c < 32 && c != '\t' && c != '\n' && c != '\r' { controls += 1 }
+    }
+    if controls == 0 { return false }
+    if nulls * 1000 > n * 163 || !whole_text(head) { return true }
+    // One to three stray control characters in 512 bytes count as binary, more count as text.
+    // It looks odd, but it is what the original decides.
+    controls * 1_000_000 <= n * 6212 || controls * 100 > n * 45
+}
+
+/// Whether `head` is UTF-8, up to one character cut at its end.
+priv fn whole_text(head: [u8]) -> bool {
+    for cut in 0u64..4 {
+        if cut < head.len() && std.bytes.is_valid_utf8(head[0..head.len() - cut]) { return true }
+    }
+    false
+}
+
+/// The line ending Cookiecutter would pick for a file: from its first line, and when the same
+/// read of 8192 bytes holds several kinds, `\r` before `\n` before `\r\n`.
+pub fn line_ending(data: [u8]) -> str {
+    let n = data.len()
+    let end: u64 = 8192
+    loop {
+        let to = std.num.min(end, n)
+        let cr = false
+        let lf = false
+        let crlf = false
+        // A `\r` at the end of a read waits for the next one, in case a `\n` follows.
+        let waiting = false
+        let i: u64 = 0
+        while i < to {
+            if data[i] == '\n' {
+                lf = true
+            } else if data[i] == '\r' {
+                if i + 1 == to {
+                    waiting = true
+                } else if data[i + 1] == '\n' {
+                    crlf = true
+                    i += 1
+                } else {
+                    cr = true
+                }
+            }
+            i += 1
+        }
+        if cr { return "\r" }
+        if lf { return "\n" }
+        if crlf { return "\r\n" }
+        if to == n { return if waiting { "\r" } else { "\n" } }
+        end += 8192
+    }
+}

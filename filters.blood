@@ -1,0 +1,408 @@
+/// Jinja2's filters and tests, and the Python methods a template may call.
+namespace cutter
+
+/// A call's arguments once they are worked out.
+pub struct Given {
+    pub plain: Vec<Value>
+    pub names: Vec<str>
+    pub named: Vec<Value>
+}
+
+/// Puts arguments in the order of `params`, as a Python call does.
+priv fn bind(what: str, params: [str], given: Given) -> Vec<Option<Value>> fails { Fault } {
+    if given.plain.len() > params.len() { fail fault("$what takes at most ${params.len()} arguments") }
+    let out: Vec<Option<Value>> = []
+    for i in 0..params.len() {
+        let value: Option<Value> = .None
+        if i < given.plain.len() { value = .Some(given.plain[i].clone()) }
+        for j in 0..given.names.len() {
+            if given.names[j] == params[i] {
+                if value.is_some() { fail fault("$what got '${params[i]}' twice") }
+                value = .Some(given.named[j].clone())
+            }
+        }
+        out.push(move value)
+    }
+    for name in given.names {
+        let found = false
+        for p in params {
+            if p == name { found = true }
+        }
+        if !found { fail fault("the argument '$name' of $what is not supported") }
+    }
+    out
+}
+
+priv fn flag(what: str, v: Option<Value>, fallback: bool) -> bool fails { Fault } {
+    if v is .Some(x) { return x.truth()? }
+    let _ = what
+    fallback
+}
+
+priv fn whole_arg(what: str, v: Option<Value>, fallback: i64) -> i64 fails { Fault } {
+    if v is .Some(x) {
+        let .Some(n) = x.whole() else { fail fault("$what needs a whole number, not ${x.type_name()}") }
+        return n
+    }
+    fallback
+}
+
+priv fn string_arg(what: str, v: Option<Value>) -> str fails { Fault } {
+    if v is .Some(x) {
+        let .Str(s) = x else { fail fault("$what needs a string, not ${x.type_name()}") }
+        return s.clone()
+    }
+    fail fault("$what misses an argument")
+}
+
+priv fn need_string(what: str, v: Value) -> str fails { Fault } {
+    if v is .Undefined { name, .. } { fail undefined_fault(name) }
+    let .Str(s) = v else { fail fault("$what needs a string, not ${v.type_name()}") }
+    s.clone()
+}
+
+pub fn count_of(v: Value) -> u64 fails { Fault } {
+    match v {
+        .Str { s } => s.char_count()
+        .Seq { items, .. } => items.len()
+        .Dict { keys, .. } => keys.len()
+        .Undefined { name, .. } => fail undefined_fault(name)
+        _ => fail fault("${v.type_name()} has no length")
+    }
+}
+
+/// Python's `int(text)`, or nothing when the text is no number.
+priv fn int_text(raw: str) -> Option<i64> fails { Fault } {
+    let s = strip_text(raw, .None, true, true)
+    let b: [u8] = s
+    let at: u64 = 0
+    if b.len() > 0 && (b[0] == '-' || b[0] == '+') { at = 1 }
+    let from = at
+    while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+    let digits = at > from
+    let whole = at
+    if digits && at < b.len() && b[at] == '.' {
+        at += 1
+        while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+    }
+    if digits && at == b.len() {
+        if whole != at && whole - from > 15 { fail fault("int is not supported for the text '$raw'") }
+        let from_sign: u64 = if b[0] == '+' { 1 } else { 0 }
+        return .Some(std.num.parse_i64(s[from_sign..whole]) catch { _ => fail fault("the number $raw is too large") })
+    }
+    let low = std.text.ascii_lower_str(s[from..].clone())
+    let odd = digits || !std.text.is_ascii(s) || low.starts_with("inf") || low.starts_with("nan") || low.starts_with(".")
+    if odd { fail fault("int is not supported for the text '$raw'") }
+    .None
+}
+
+/// Sorts by `keys`, keeping equal items in their order.
+priv fn sorted(items: Vec<Value>, keys: Vec<Value>, reverse: bool) -> Vec<Value> fails { Fault } {
+    let order: Vec<u64> = []
+    for i in 0..items.len() {
+        let at = order.len()
+        while at > 0 {
+            let way = keys[i].order(keys[order[at - 1]])?
+            let before = if reverse { way is .Greater } else { way is .Less }
+            if !before { break }
+            at -= 1
+        }
+        order.push(i)
+        let j = order.len() - 1
+        while j > at {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[at] = i
+    }
+    let out: Vec<Value> = []
+    for i in order { out.push(items[i].clone()) }
+    out
+}
+
+priv fn fold_key(v: Value, exact: bool) -> Value fails { Fault } {
+    if !exact {
+        if v is .Str { s } { return Value.Str(lower_text(s)?) }
+    }
+    v.clone()
+}
+
+priv fn empty_item(which: str) -> Value { Value.Undefined { name: "the $which item of an empty value", soft: false } }
+
+pub fn apply_filter(name: str, v: Value, given: Given) -> Value fails { Fault } {
+    let what = "the filter '$name'"
+    if name == "default" || name == "d" {
+        let a = bind(what, ["default_value", "boolean"], given)?
+        let missing = v is .Undefined { .. }
+        if !missing && flag(what, a[1], false)? { missing = !v.truth()? }
+        if !missing { return v.clone() }
+        if a[0] is .Some(x) { return x.clone() }
+        return Value.Str("")
+    }
+    if v is .Undefined { name: gone, soft } {
+        if !soft { fail undefined_fault(gone) }
+    }
+    if name == "lower" || name == "upper" || name == "title" || name == "capitalize" || name == "string" {
+        let _ = bind(what, [], given)?
+        let s = v.text()?
+        return Value.Str(if name == "lower" { lower_text(s)? } else if name == "upper" { upper_text(s)? } else if name == "title" { title_filter(s)? } else if name == "capitalize" { capital_text(s)? } else { s })
+    }
+    if name == "trim" {
+        let a = bind(what, ["chars"], given)?
+        let cut: Option<str> = .None
+        if a[0].is_some() { cut = .Some(string_arg(what, a[0])?) }
+        return Value.Str(strip_text(v.text()?, cut, true, true))
+    }
+    if name == "replace" {
+        let a = bind(what, ["old", "new", "count"], given)?
+        let .Some(old) = a[0].clone() else { fail fault("$what misses an argument") }
+        let .Some(new) = a[1].clone() else { fail fault("$what misses an argument") }
+        return Value.Str(replace_text(v.text()?, old.text()?, new.text()?, whole_arg(what, a[2], -1)?)?)
+    }
+    if name == "length" || name == "count" {
+        let _ = bind(what, [], given)?
+        return Value.Int(count_of(v)?.to_i64())
+    }
+    if name == "join" {
+        let a = bind(what, ["d"], given)?
+        let sep: str = ""
+        if a[0] is .Some(x) { sep = x.text()? }
+        let out: str = ""
+        let items = v.elements()?
+        for i in 0..items.len() {
+            if i > 0 { out.push(sep) }
+            items[i].print(mut out)?
+        }
+        return Value.Str(out)
+    }
+    if name == "first" || name == "last" {
+        let _ = bind(what, [], given)?
+        let items = v.elements()?
+        if items.is_empty() { return empty_item(name) }
+        return items[if name == "first" { 0 } else { items.len() - 1 }].clone()
+    }
+    if name == "list" {
+        let _ = bind(what, [], given)?
+        return list_value(v.elements()?)
+    }
+    if name == "reverse" {
+        let _ = bind(what, [], given)?
+        let items = v.elements()?
+        items.reverse()
+        if v is .Str { .. } {
+            let out: str = ""
+            for x in items { x.print(mut out)? }
+            return Value.Str(out)
+        }
+        return Value.Seq { items: move items, shape: .View }
+    }
+    if name == "sort" {
+        let a = bind(what, ["reverse", "case_sensitive"], given)?
+        let exact = flag(what, a[1], false)?
+        let items = v.elements()?
+        let keys: Vec<Value> = []
+        for x in items { keys.push(fold_key(x, exact)?) }
+        return list_value(sorted(items, keys, flag(what, a[0], false)?)?)
+    }
+    if name == "dictsort" {
+        let a = bind(what, ["case_sensitive", "by", "reverse"], given)?
+        let .Dict { keys: names, values, .. } = v else { fail fault("$what needs a dictionary, not ${v.type_name()}") }
+        let by: str = if a[1].is_some() { string_arg(what, a[1])? } else { "key" }
+        if by != "key" && by != "value" { fail fault("$what sorts by 'key' or 'value'") }
+        let exact = flag(what, a[0], false)?
+        let items: Vec<Value> = []
+        let keys: Vec<Value> = []
+        for i in 0..names.len() {
+            items.push(pair(names[i], values[i]))
+            keys.push(if by == "key" { fold_key(text_value(names[i]), exact)? } else { fold_key(values[i], exact)? })
+        }
+        return list_value(sorted(items, keys, flag(what, a[2], false)?)?)
+    }
+    if name == "int" {
+        let a = bind(what, ["default"], given)?
+        if v is .Undefined { name: gone, .. } { fail undefined_fault(gone) }
+        let fallback = whole_arg(what, a[0], 0)?
+        if v.whole() is .Some(n) { return Value.Int(n) }
+        if v is .Float { text } { return Value.Int(int_text(text)? ?? 0) }
+        if v is .Str { s } { return Value.Int(int_text(s)? ?? fallback) }
+        return Value.Int(fallback)
+    }
+    if name == "slugify" {
+        let a = bind(what, ["entities", "decimal", "hexadecimal", "max_length", "word_boundary", "separator", "save_order", "stopwords", "regex_pattern", "lowercase"], given)?
+        for i in [0u64, 1, 2, 4, 6, 7, 8] {
+            if a[i].is_some() { fail fault("$what supports only max_length, separator and lowercase") }
+        }
+        let max = whole_arg(what, a[3], 0)?
+        let sep: str = if a[5].is_some() { string_arg(what, a[5])? } else { "-" }
+        return Value.Str(slug(need_string(what, v)?, if max > 0 { max.to_u64() } else { 0 }, sep, flag(what, a[9], true)?)?)
+    }
+    if name == "indent" {
+        let a = bind(what, ["width", "first", "blank"], given)?
+        let width = whole_arg(what, a[0], 4)?
+        if width < 0 || width > 1000 { fail fault("$what needs a width from 0 to 1000") }
+        return Value.Str(indent_text(need_string(what, v)?, width.to_u64(), flag(what, a[1], false)?, flag(what, a[2], false)?)?)
+    }
+    if name == "jsonify" {
+        let a = bind(what, ["indent"], given)?
+        let out: str = ""
+        let indent: Option<u64> = .Some(4)
+        if a[0] is .Some(x) {
+            if x is .None {
+                indent = .None
+            } else {
+                let width = whole_arg(what, a[0], 4)?
+                if width < 0 || width > 1000 { fail fault("$what needs an indent from 0 to 1000") }
+                indent = .Some(width.to_u64())
+            }
+        }
+        to_json(v, indent, 0, mut out)?
+        return Value.Str(out)
+    }
+    fail fault("$what is not supported")
+}
+
+pub fn pair(key: str, value: Value) -> Value {
+    let items: Vec<Value> = [text_value(key), value.clone()]
+    Value.Seq { items: move items, shape: .Tuple }
+}
+
+pub fn apply_test(name: str, v: Value, given: Given) -> bool fails { Fault } {
+    let what = "the test '$name'"
+    let compared = name == "eq" || name == "equalto" || name == "ne" || name == "lt" || name == "le" || name == "gt" || name == "ge" || name == "in" || name == "divisibleby"
+    let params: Vec<str> = []
+    if compared { params.push("other") }
+    let a = bind(what, params, given)?
+    if name == "defined" { return !(v is .Undefined { .. }) }
+    if name == "undefined" { return v is .Undefined { .. } }
+    if compared {
+        let .Some(other) = a[0].clone() else { fail fault("$what misses an argument") }
+        if name == "eq" || name == "equalto" { return v.same(other)? }
+        if name == "ne" { return !v.same(other)? }
+        if name == "in" { return other.holds(v)? }
+        if name == "divisibleby" { return int_mod(whole_of(what, v)?, whole_of(what, other)?)? == 0 }
+        return ordered(name, v.order(other)?)
+    }
+    if name == "odd" || name == "even" {
+        return (int_mod(whole_of(what, v)?, 2)? == 1) == (name == "odd")
+    }
+    if name == "none" { return v is .None }
+    if name == "boolean" { return v is .Bool { .. } }
+    if name == "true" || name == "false" {
+        if v is .Bool { on } { return on == (name == "true") }
+        return false
+    }
+    if name == "string" { return v is .Str { .. } }
+    if name == "integer" { return v is .Int { .. } }
+    if name == "number" { return v is .Int { .. } || v is .Bool { .. } || v is .Float { .. } }
+    if name == "mapping" { return v is .Dict { .. } }
+    // `sequence` and `iterable` look at the value, so a missing one stops the run.
+    if v is .Undefined { name: gone, .. } { fail undefined_fault(gone) }
+    if v is .Loop { .. } { fail fault("$what is not supported for the loop variable") }
+    if name == "sequence" {
+        if v is .Seq { shape, .. } {
+            if shape == Shape.View { fail fault("$what is not supported for a Python view or range") }
+        }
+    }
+    v is .Str { .. } || v is .Seq { .. } || v is .Dict { .. }
+}
+
+priv fn ordered(name: str, way: Ordering) -> bool {
+    if name == "lt" { return way is .Less }
+    if name == "le" { return !(way is .Greater) }
+    if name == "gt" { return way is .Greater }
+    !(way is .Less)
+}
+
+priv fn whole_of(what: str, v: Value) -> i64 fails { Fault } {
+    if v is .Undefined { name, .. } { fail undefined_fault(name) }
+    let .Some(n) = v.whole() else { fail fault("$what needs a whole number, not ${v.type_name()}") }
+    n
+}
+
+/// Python's `%`: the answer takes the sign of `b`.
+pub fn int_mod(a: i64, b: i64) -> i64 fails { Fault } {
+    if b == 0 { fail fault("division by zero") }
+    if b == -1 { return 0 }
+    let r = a % b
+    if r != 0 && (r < 0) != (b < 0) { r + b } else { r }
+}
+
+/// Python's `//`, which rounds down.
+pub fn int_div(a: i64, b: i64) -> i64 fails { Fault } {
+    if b == 0 { fail fault("division by zero") }
+    if b == -1 { return std.i64.checked_sub(0, a) catch { _ => fail fault("the result is too large") } }
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+pub fn call_method(v: Value, name: str, given: Given) -> Value fails { Fault } {
+    if given.names.len() > 0 { fail fault("named arguments of $name() are not supported") }
+    let what = "$name()"
+    match v {
+        .Str { s } => str_method(s, name, what, given)?
+        .Dict { keys, values, .. } => {
+            if name == "get" {
+                let a = bind(what, ["key", "default"], given)?
+                if v.entry(string_arg(what, a[0])?) is .Some(found) { return found.to_owned() }
+                if a[1] is .Some(x) { return x.clone() }
+                return Value.None
+            }
+            if name != "keys" && name != "values" && name != "items" { fail fault("a dictionary has no method $name()") }
+            let _ = bind(what, [], given)?
+            let out: Vec<Value> = []
+            for i in 0..keys.len() {
+                out.push(if name == "keys" { text_value(keys[i]) } else if name == "values" { values[i].clone() } else { pair(keys[i], values[i]) })
+            }
+            Value.Seq { items: move out, shape: .View }
+        }
+        .Undefined { name: gone, .. } => fail undefined_fault(gone)
+        _ => fail fault("${v.type_name()} has no method $name() here")
+    }
+}
+
+priv fn str_method(s: str, name: str, what: str, given: Given) -> Value fails { Fault } {
+    if name == "lower" || name == "upper" || name == "title" || name == "capitalize" {
+        let _ = bind(what, [], given)?
+        return Value.Str(if name == "lower" { lower_text(s)? } else if name == "upper" { upper_text(s)? } else if name == "title" { title_method(s)? } else { capital_text(s)? })
+    }
+    if name == "strip" || name == "lstrip" || name == "rstrip" {
+        let a = bind(what, ["chars"], given)?
+        let cut: Option<str> = .None
+        if a[0] is .Some(x) {
+            if !(x is .None) { cut = .Some(string_arg(what, a[0])?) }
+        }
+        return Value.Str(strip_text(s, cut, name != "rstrip", name != "lstrip"))
+    }
+    if name == "replace" {
+        let a = bind(what, ["old", "new", "count"], given)?
+        return Value.Str(replace_text(s, string_arg(what, a[0])?, string_arg(what, a[1])?, whole_arg(what, a[2], -1)?)?)
+    }
+    if name == "split" {
+        let a = bind(what, ["sep", "maxsplit"], given)?
+        let sep: Option<str> = .None
+        if a[0] is .Some(x) {
+            if !(x is .None) { sep = .Some(string_arg(what, a[0])?) }
+        }
+        return list_value(split_text(s, sep, whole_arg(what, a[1], -1)?)?)
+    }
+    if name == "join" {
+        let a = bind(what, ["items"], given)?
+        let .Some(over) = a[0].clone() else { fail fault("$what misses an argument") }
+        let out: str = ""
+        let items = over.elements()?
+        for i in 0..items.len() {
+            if i > 0 { out.push(s) }
+            out.push(need_string(what, items[i])?)
+        }
+        return Value.Str(out)
+    }
+    if name == "startswith" || name == "endswith" || name == "removeprefix" || name == "removesuffix" {
+        let a = bind(what, ["part"], given)?
+        let part = string_arg(what, a[0])?
+        if name == "startswith" { return Value.Bool(s.starts_with(part)) }
+        if name == "endswith" { return Value.Bool(s.ends_with(part)) }
+        if name == "removeprefix" { return Value.Str(if s.starts_with(part) { s[part.len()..].clone() } else { s.clone() }) }
+        return Value.Str(if s.ends_with(part) { s[0..s.len() - part.len()].clone() } else { s.clone() })
+    }
+    fail fault("a string has no method $name()")
+}

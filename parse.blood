@@ -1,0 +1,628 @@
+/// Turns tokens into a program: expressions and statements that point at each other by index.
+/// Anything Jinja2 has that this program lacks is refused here, before a single byte is written.
+namespace cutter
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    FloorDiv
+    Mod
+}
+
+@derive(Copy, Eq)
+pub enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    In
+    NotIn
+}
+
+pub struct CmpPart {
+    pub op: CmpOp
+    pub right: u64
+}
+
+pub struct Named {
+    pub name: str
+    pub expr: u64
+}
+
+pub struct Args {
+    pub plain: Vec<u64>
+    pub named: Vec<Named>
+}
+
+pub enum Expr {
+    Const { value: Value }
+    Name { name: str }
+    Attr { of: u64, name: str }
+    Item { of: u64, key: u64 }
+    Slice { of: u64, from: Option<u64>, to: Option<u64> }
+    /// `range(..)`, the only plain function.
+    Range { args: Args }
+    Method { of: u64, name: str, args: Args }
+    Filter { of: u64, name: str, args: Args }
+    Test { of: u64, name: str, args: Args }
+    Neg { of: u64 }
+    Pos { of: u64 }
+    Not { of: u64 }
+    Both { a: u64, b: u64 }
+    Either { a: u64, b: u64 }
+    Bin { op: BinOp, a: u64, b: u64 }
+    Join { parts: Vec<u64> }
+    Compare { first: u64, rest: Vec<CmpPart> }
+    Choose { cond: u64, yes: u64, no: Option<u64> }
+    Seq { items: Vec<u64>, shape: Shape }
+    Dict { keys: Vec<u64>, values: Vec<u64> }
+}
+
+pub struct Branch {
+    pub cond: u64
+    pub body: u64
+}
+
+pub enum StmtKind {
+    Text { text: str }
+    Print { expr: u64 }
+    If { branches: Vec<Branch>, last: Option<u64> }
+    For { names: Vec<str>, unpack: bool, over: u64, when: Option<u64>, body: u64, empty: Option<u64> }
+    Set { names: Vec<str>, unpack: bool, expr: u64 }
+    Capture { name: str, body: u64 }
+    Include { expr: u64, optional: bool }
+    Now { zone: u64, format: Option<u64> }
+}
+
+pub struct Stmt {
+    pub line: u64
+    pub kind: StmtKind
+}
+
+/// A parsed template. `exprs` and `blocks` are named by index; `root` is the outer block.
+pub struct Template {
+    pub exprs: Vec<Expr>
+    pub blocks: Vec<Vec<Stmt>>
+    pub root: u64
+}
+
+pub const FILTERS: [str; 22] = ["capitalize", "count", "d", "default", "dictsort", "first", "indent", "int", "join", "jsonify", "last", "length", "list", "lower", "replace", "reverse", "slugify", "sort", "string", "title", "trim", "upper"]
+pub const TESTS: [str; 23] = ["boolean", "defined", "divisibleby", "eq", "equalto", "even", "false", "ge", "gt", "in", "integer", "iterable", "le", "lt", "mapping", "ne", "none", "number", "odd", "sequence", "string", "true", "undefined"]
+pub const METHODS: [str; 18] = ["capitalize", "endswith", "get", "items", "join", "keys", "lower", "lstrip", "removeprefix", "removesuffix", "replace", "rstrip", "split", "startswith", "strip", "title", "upper", "values"]
+
+/// How deep a template may nest before it is refused; each level is a few recursive calls.
+priv const MAX_DEPTH: u64 = 200
+
+priv struct Parser {
+    priv toks: Vec<Token>
+    priv at: u64 = 0
+    priv depth: u64 = 0
+    priv exprs: Vec<Expr>
+    priv blocks: Vec<Vec<Stmt>>
+}
+
+pub fn parse(src: str, trim: Trim) -> Template fails { Fault } {
+    let p = Parser { toks: tokenize(src, trim)?, exprs: [], blocks: [] }
+    let root = block(mut p, [])?
+    Template { exprs: std.mem.take(mut p.exprs), blocks: std.mem.take(mut p.blocks), root }
+}
+
+priv fn known(list: [str], name: str) -> bool {
+    for x in list {
+        if x == name { return true }
+    }
+    false
+}
+
+priv fn bad(p: Parser, msg: str) -> Fault { Fault { msg: msg.clone(), line: p.toks[p.at].line } }
+
+priv fn at_op(p: Parser, text: str) -> bool { p.toks[p.at].kind == Kind.Op && p.toks[p.at].text == text }
+
+priv fn at_name(p: Parser, text: str) -> bool { p.toks[p.at].kind == Kind.Name && p.toks[p.at].text == text }
+
+priv fn skip_op(mut p: Parser, text: str) -> bool {
+    if !at_op(p, text) { return false }
+    p.at += 1
+    true
+}
+
+priv fn skip_name(mut p: Parser, text: str) -> bool {
+    if !at_name(p, text) { return false }
+    p.at += 1
+    true
+}
+
+priv fn need_op(mut p: Parser, text: str) fails { Fault } {
+    if !skip_op(mut p, text) { fail bad(p, "expected '$text', found ${what(p)}") }
+}
+
+priv fn what(p: Parser) -> str {
+    let t = p.toks[p.at].text.clone()
+    match p.toks[p.at].kind {
+        .End => "the end of the template"
+        .PrintEnd | .BlockEnd => "the end of the tag"
+        _ => "'$t'"
+    }
+}
+
+priv fn need_name(mut p: Parser) -> str fails { Fault } {
+    if p.toks[p.at].kind != Kind.Name { fail bad(p, "expected a name, found ${what(p)}") }
+    let name = p.toks[p.at].text.clone()
+    p.at += 1
+    name
+}
+
+priv fn need_end(mut p: Parser, kind: Kind) fails { Fault } {
+    if p.toks[p.at].kind != kind { fail bad(p, "expected the end of the tag, found ${what(p)}") }
+    p.at += 1
+}
+
+priv fn add(mut p: Parser, move e: Expr) -> u64 {
+    p.exprs.push(move e)
+    p.exprs.len() - 1
+}
+
+priv fn deeper(mut p: Parser) fails { Fault } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail bad(p, "the template nests too deeply") }
+}
+
+/// Reads statements up to one of the `ends` tags and stops at its name.
+priv fn block(mut p: Parser, ends: [str]) -> u64 fails { Fault } {
+    deeper(mut p)?
+    let out: Vec<Stmt> = []
+    let opened = p.toks[p.at].line
+    loop {
+        let line = p.toks[p.at].line
+        let kind = p.toks[p.at].kind
+        if kind == Kind.End {
+            if ends.len() > 0 { fail Fault { msg: "a block is never closed: expected '${ends[ends.len() - 1]}'", line: opened } }
+            break
+        }
+        p.at += 1
+        if kind == Kind.Text {
+            out.push(Stmt { line, kind: .Text(p.toks[p.at - 1].text.clone()) })
+        } else if kind == Kind.PrintBegin {
+            let expr = tuple(mut p, true)?
+            need_end(mut p, .PrintEnd)?
+            out.push(Stmt { line, kind: .Print(expr) })
+        } else {
+            if p.toks[p.at].kind == Kind.Name && known(ends, p.toks[p.at].text) { break }
+            let made = statement(mut p)?
+            out.push(Stmt { line, kind: move made })
+        }
+    }
+    p.depth -= 1
+    p.blocks.push(move out)
+    p.blocks.len() - 1
+}
+
+priv fn statement(mut p: Parser) -> StmtKind fails { Fault } {
+    let name = need_name(mut p)?
+    if name == "if" { return if_statement(mut p)? }
+    if name == "for" { return for_statement(mut p)? }
+    if name == "set" { return set_statement(mut p)? }
+    if name == "include" { return include_statement(mut p)? }
+    if name == "now" {
+        let zone = expression(mut p)?
+        let format: Option<u64> = .None
+        if skip_op(mut p, ",") { format = .Some(expression(mut p)?) }
+        need_end(mut p, .BlockEnd)?
+        return .Now { zone, format }
+    }
+    p.at -= 1
+    if name.starts_with("end") || name == "else" || name == "elif" { fail bad(p, "'$name' does not belong here") }
+    fail bad(p, "the tag '$name' is not supported")
+}
+
+priv fn if_statement(mut p: Parser) -> StmtKind fails { Fault } {
+    let branches: Vec<Branch> = []
+    let last: Option<u64> = .None
+    loop {
+        let cond = tuple(mut p, false)?
+        need_end(mut p, .BlockEnd)?
+        let body = block(mut p, ["elif", "else", "endif"])?
+        branches.push(Branch { cond, body })
+        let word = need_name(mut p)?
+        if word == "elif" { continue }
+        if word == "else" {
+            need_end(mut p, .BlockEnd)?
+            last = .Some(block(mut p, ["endif"])?)
+            p.at += 1
+        }
+        break
+    }
+    need_end(mut p, .BlockEnd)?
+    .If { branches: move branches, last }
+}
+
+/// The names before `in` or `=`: one name, or several to unpack into.
+priv fn targets(mut p: Parser, mut unpack: bool) -> Vec<str> fails { Fault } {
+    let names: Vec<str> = []
+    let wrapped = skip_op(mut p, "(")
+    loop {
+        if at_name(p, "in") { fail bad(p, "expected a name, found 'in'") }
+        let name = need_name(mut p)?
+        if known(["true", "false", "none", "True", "False", "None", "loop"], name) { fail bad(p, "cannot assign to '$name'") }
+        if at_op(p, ".") { fail bad(p, "namespace assignment is not supported") }
+        names.push(name)
+        if !skip_op(mut p, ",") { break }
+        unpack = true
+    }
+    if wrapped { need_op(mut p, ")")? }
+    names
+}
+
+priv fn for_statement(mut p: Parser) -> StmtKind fails { Fault } {
+    let unpack = false
+    let names = targets(mut p, mut unpack)?
+    if !skip_name(mut p, "in") { fail bad(p, "expected 'in', found ${what(p)}") }
+    let over = tuple(mut p, false)?
+    let when: Option<u64> = .None
+    if skip_name(mut p, "if") { when = .Some(expression(mut p)?) }
+    if at_name(p, "recursive") { fail bad(p, "recursive loops are not supported") }
+    need_end(mut p, .BlockEnd)?
+    let body = block(mut p, ["else", "endfor"])?
+    let empty: Option<u64> = .None
+    if need_name(mut p)? == "else" {
+        need_end(mut p, .BlockEnd)?
+        empty = .Some(block(mut p, ["endfor"])?)
+        p.at += 1
+    }
+    need_end(mut p, .BlockEnd)?
+    .For { names: move names, unpack, over, when, body, empty }
+}
+
+priv fn set_statement(mut p: Parser) -> StmtKind fails { Fault } {
+    let unpack = false
+    let names = targets(mut p, mut unpack)?
+    if skip_op(mut p, "=") {
+        let expr = tuple(mut p, true)?
+        need_end(mut p, .BlockEnd)?
+        return .Set { names: move names, unpack, expr }
+    }
+    if at_op(p, "|") { fail bad(p, "filters on a set block are not supported") }
+    if unpack { fail bad(p, "a set block takes one name") }
+    need_end(mut p, .BlockEnd)?
+    let body = block(mut p, ["endset"])?
+    p.at += 1
+    need_end(mut p, .BlockEnd)?
+    .Capture { name: names[0].clone(), body }
+}
+
+priv fn include_statement(mut p: Parser) -> StmtKind fails { Fault } {
+    let expr = expression(mut p)?
+    let optional = false
+    if skip_name(mut p, "ignore") {
+        if !skip_name(mut p, "missing") { fail bad(p, "expected 'missing', found ${what(p)}") }
+        optional = true
+    }
+    if skip_name(mut p, "with") {
+        if !skip_name(mut p, "context") { fail bad(p, "expected 'context', found ${what(p)}") }
+    }
+    if at_name(p, "without") { fail bad(p, "including without context is not supported") }
+    need_end(mut p, .BlockEnd)?
+    .Include { expr, optional }
+}
+
+/// Expressions with commas between them make a tuple. `full` allows `a if b else c`.
+priv fn tuple(mut p: Parser, full: bool) -> u64 fails { Fault } {
+    let first = if full { expression(mut p)? } else { either(mut p)? }
+    if !at_op(p, ",") { return first }
+    let items: Vec<u64> = [first]
+    while skip_op(mut p, ",") {
+        let kind = p.toks[p.at].kind
+        if kind == Kind.PrintEnd || kind == Kind.BlockEnd || at_op(p, ")") { break }
+        items.push(if full { expression(mut p)? } else { either(mut p)? })
+    }
+    add(mut p, .Seq { items: move items, shape: .Tuple })
+}
+
+priv fn expression(mut p: Parser) -> u64 fails { Fault } {
+    deeper(mut p)?
+    let value = either(mut p)?
+    while skip_name(mut p, "if") {
+        let cond = either(mut p)?
+        let no: Option<u64> = .None
+        if skip_name(mut p, "else") { no = .Some(expression(mut p)?) }
+        value = add(mut p, .Choose { cond, yes: value, no })
+    }
+    p.depth -= 1
+    value
+}
+
+priv fn either(mut p: Parser) -> u64 fails { Fault } {
+    let depth = p.depth
+    let a = both(mut p)?
+    while skip_name(mut p, "or") {
+        deeper(mut p)?
+        let b = both(mut p)?
+        a = add(mut p, .Either { a, b })
+    }
+    p.depth = depth
+    a
+}
+
+priv fn both(mut p: Parser) -> u64 fails { Fault } {
+    let depth = p.depth
+    let a = negation(mut p)?
+    while skip_name(mut p, "and") {
+        deeper(mut p)?
+        let b = negation(mut p)?
+        a = add(mut p, .Both { a, b })
+    }
+    p.depth = depth
+    a
+}
+
+priv fn negation(mut p: Parser) -> u64 fails { Fault } {
+    if skip_name(mut p, "not") {
+        deeper(mut p)?
+        let of = negation(mut p)?
+        p.depth -= 1
+        return add(mut p, .Not(of))
+    }
+    comparison(mut p)?
+}
+
+priv fn compare_op(mut p: Parser) -> Option<CmpOp> {
+    if skip_op(mut p, "==") { return .Some(.Eq) }
+    if skip_op(mut p, "!=") { return .Some(.Ne) }
+    if skip_op(mut p, "<") { return .Some(.Lt) }
+    if skip_op(mut p, "<=") { return .Some(.Le) }
+    if skip_op(mut p, ">") { return .Some(.Gt) }
+    if skip_op(mut p, ">=") { return .Some(.Ge) }
+    if skip_name(mut p, "in") { return .Some(.In) }
+    if at_name(p, "not") && p.toks[p.at + 1].kind == Kind.Name && p.toks[p.at + 1].text == "in" {
+        p.at += 2
+        return .Some(.NotIn)
+    }
+    .None
+}
+
+priv fn comparison(mut p: Parser) -> u64 fails { Fault } {
+    let first = sum(mut p)?
+    let rest: Vec<CmpPart> = []
+    while compare_op(mut p) is .Some(op) {
+        let right = sum(mut p)?
+        rest.push(CmpPart { op, right })
+    }
+    if rest.is_empty() { return first }
+    add(mut p, .Compare { first, rest: move rest })
+}
+
+priv fn sum(mut p: Parser) -> u64 fails { Fault } {
+    let depth = p.depth
+    let a = joined(mut p)?
+    loop {
+        let op = if skip_op(mut p, "+") { BinOp.Add } else if skip_op(mut p, "-") { BinOp.Sub } else {
+            p.depth = depth
+            return a
+        }
+        deeper(mut p)?
+        let b = joined(mut p)?
+        a = add(mut p, .Bin { op, a, b })
+    }
+}
+
+priv fn joined(mut p: Parser) -> u64 fails { Fault } {
+    let first = product(mut p)?
+    if !at_op(p, "~") { return first }
+    let parts: Vec<u64> = [first]
+    while skip_op(mut p, "~") { parts.push(product(mut p)?) }
+    add(mut p, .Join(move parts))
+}
+
+priv fn product(mut p: Parser) -> u64 fails { Fault } {
+    let depth = p.depth
+    let a = signed(mut p, true)?
+    loop {
+        if at_op(p, "/") { fail bad(p, "the operator '/' is not supported; use '//'") }
+        if at_op(p, "**") { fail bad(p, "the operator '**' is not supported") }
+        let op = if skip_op(mut p, "*") { BinOp.Mul } else if skip_op(mut p, "//") { BinOp.FloorDiv } else if skip_op(mut p, "%") { BinOp.Mod } else {
+            p.depth = depth
+            return a
+        }
+        deeper(mut p)?
+        let b = signed(mut p, true)?
+        a = add(mut p, .Bin { op, a, b })
+    }
+}
+
+priv fn signed(mut p: Parser, filters: bool) -> u64 fails { Fault } {
+    deeper(mut p)?
+    let e: u64 = 0
+    if skip_op(mut p, "-") {
+        let of = signed(mut p, false)?
+        e = add(mut p, .Neg(of))
+    } else if skip_op(mut p, "+") {
+        let of = signed(mut p, false)?
+        e = add(mut p, .Pos(of))
+    } else {
+        e = primary(mut p)?
+        e = postfix(mut p, e)?
+    }
+    if filters { e = filtered(mut p, e)? }
+    p.depth -= 1
+    e
+}
+
+priv fn primary(mut p: Parser) -> u64 fails { Fault } {
+    let kind = p.toks[p.at].kind
+    let text = p.toks[p.at].text.clone()
+    if kind == Kind.Name {
+        if text == "loop" && at_call(p, p.at + 1) { fail bad(p, "calling loop is not supported") }
+        p.at += 1
+        if text == "true" || text == "True" { return add(mut p, .Const(Value.Bool(true))) }
+        if text == "false" || text == "False" { return add(mut p, .Const(Value.Bool(false))) }
+        if text == "none" || text == "None" { return add(mut p, .Const(Value.None)) }
+        return add(mut p, .Name(text))
+    }
+    if kind == Kind.Str {
+        let joined_text = text.clone()
+        p.at += 1
+        while p.toks[p.at].kind == Kind.Str {
+            joined_text.push(p.toks[p.at].text)
+            p.at += 1
+        }
+        return add(mut p, .Const(Value.Str(joined_text)))
+    }
+    if kind == Kind.Int || kind == Kind.Float {
+        let made = number_value(text) catch { Fault { msg, .. } => fail bad(p, msg) }
+        p.at += 1
+        return add(mut p, .Const(move made))
+    }
+    if skip_op(mut p, "(") {
+        if skip_op(mut p, ")") {
+            let none: Vec<u64> = []
+            return add(mut p, .Seq { items: move none, shape: .Tuple })
+        }
+        let inner = tuple(mut p, true)?
+        need_op(mut p, ")")?
+        return inner
+    }
+    if skip_op(mut p, "[") {
+        let items: Vec<u64> = []
+        while !at_op(p, "]") {
+            if items.len() > 0 { need_op(mut p, ",")? }
+            if at_op(p, "]") { break }
+            items.push(expression(mut p)?)
+        }
+        need_op(mut p, "]")?
+        return add(mut p, .Seq { items: move items, shape: .List })
+    }
+    if skip_op(mut p, "{") {
+        let keys: Vec<u64> = []
+        let values: Vec<u64> = []
+        while !at_op(p, "}") {
+            if keys.len() > 0 { need_op(mut p, ",")? }
+            if at_op(p, "}") { break }
+            keys.push(expression(mut p)?)
+            need_op(mut p, ":")?
+            values.push(expression(mut p)?)
+        }
+        need_op(mut p, "}")?
+        return add(mut p, .Dict { keys: move keys, values: move values })
+    }
+    fail bad(p, "unexpected ${what(p)}")
+}
+
+priv fn at_call(p: Parser, at: u64) -> bool { p.toks[at].kind == Kind.Op && p.toks[at].text == "(" }
+
+/// Reads the arguments of a call; the opening parenthesis is already read.
+priv fn call_args(mut p: Parser) -> Args fails { Fault } {
+    let args = Args { plain: [], named: [] }
+    let first = true
+    while !at_op(p, ")") {
+        if !first { need_op(mut p, ",")? }
+        if at_op(p, ")") { break }
+        first = false
+        if at_op(p, "*") || at_op(p, "**") { fail bad(p, "starred arguments are not supported") }
+        if p.toks[p.at].kind == Kind.Name && p.toks[p.at + 1].kind == Kind.Op && p.toks[p.at + 1].text == "=" {
+            let name = need_name(mut p)?
+            p.at += 1
+            let expr = expression(mut p)?
+            args.named.push(Named { name, expr })
+        } else {
+            if args.named.len() > 0 { fail bad(p, "a plain argument follows a named one") }
+            args.plain.push(expression(mut p)?)
+        }
+    }
+    need_op(mut p, ")")?
+    args
+}
+
+priv fn postfix(mut p: Parser, of: u64) -> u64 fails { Fault } {
+    let depth = p.depth
+    let e = of
+    loop {
+        deeper(mut p)?
+        if skip_op(mut p, ".") {
+            if p.toks[p.at].kind == Kind.Int {
+                let key = primary(mut p)?
+                e = add(mut p, .Item { of: e, key })
+                continue
+            }
+            let name = need_name(mut p)?
+            if at_op(p, "(") {
+                if !known(METHODS, name) { fail bad(p, "the method '$name' is not supported") }
+                p.at += 1
+                let args = call_args(mut p)?
+                e = add(mut p, .Method { of: e, name, args: move args })
+            } else {
+                e = add(mut p, .Attr { of: e, name })
+            }
+        } else if skip_op(mut p, "[") {
+            e = subscript(mut p, e)?
+        } else if at_op(p, "(") {
+            let called: str = ""
+            if p.exprs[e] is .Name { name } { called = name.clone() }
+            if called != "range" { fail bad(p, if called.is_empty() { "this call is not supported" } else { "the function '$called' is not supported" }) }
+            p.at += 1
+            let args = call_args(mut p)?
+            e = add(mut p, .Range(move args))
+        } else {
+            p.depth = depth
+            return e
+        }
+    }
+}
+
+priv fn subscript(mut p: Parser, of: u64) -> u64 fails { Fault } {
+    let from: Option<u64> = .None
+    if !at_op(p, ":") {
+        let key = expression(mut p)?
+        if skip_op(mut p, "]") { return add(mut p, .Item { of, key }) }
+        from = .Some(key)
+    }
+    if !skip_op(mut p, ":") { fail bad(p, "expected ']', found ${what(p)}") }
+    let to: Option<u64> = .None
+    if !at_op(p, "]") && !at_op(p, ":") { to = .Some(expression(mut p)?) }
+    if at_op(p, ":") { fail bad(p, "slices with a step are not supported") }
+    need_op(mut p, "]")?
+    add(mut p, .Slice { of, from, to })
+}
+
+priv fn filtered(mut p: Parser, of: u64) -> u64 fails { Fault } {
+    let depth = p.depth
+    let e = of
+    loop {
+        deeper(mut p)?
+        if skip_op(mut p, "|") {
+            let name = need_name(mut p)?
+            if at_op(p, ".") || !known(FILTERS, name) { fail bad(p, "the filter '$name' is not supported") }
+            let args = Args { plain: [], named: [] }
+            if skip_op(mut p, "(") { args = call_args(mut p)? }
+            e = add(mut p, .Filter { of: e, name, args: move args })
+        } else if skip_name(mut p, "is") {
+            e = tested(mut p, e)?
+        } else if at_op(p, "(") {
+            fail bad(p, "this call is not supported")
+        } else {
+            p.depth = depth
+            return e
+        }
+    }
+}
+
+priv fn tested(mut p: Parser, of: u64) -> u64 fails { Fault } {
+    let negated = skip_name(mut p, "not")
+    let name = need_name(mut p)?
+    if at_op(p, ".") || !known(TESTS, name) { fail bad(p, "the test '$name' is not supported") }
+    let args = Args { plain: [], named: [] }
+    let kind = p.toks[p.at].kind
+    if skip_op(mut p, "(") {
+        args = call_args(mut p)?
+    } else if kind == Kind.Str || kind == Kind.Int || kind == Kind.Float || at_op(p, "[") || at_op(p, "{") || (kind == Kind.Name && !known(["else", "or", "and"], p.toks[p.at].text)) {
+        if at_name(p, "is") { fail bad(p, "tests cannot be chained with 'is'") }
+        let arg = primary(mut p)?
+        args.plain.push(postfix(mut p, arg)?)
+    }
+    let e = add(mut p, .Test { of, name, args: move args })
+    if negated { e = add(mut p, .Not(e)) }
+    e
+}

@@ -1,0 +1,135 @@
+/// The command line.
+namespace cutter
+
+pub const VERSION: str = "0.1.0"
+
+pub const HELP: str = """
+    Usage: cookiecutter-blood [OPTIONS] TEMPLATE [KEY=VALUE]...
+
+    Creates a project from TEMPLATE, a local Cookiecutter template folder.
+    KEY=VALUE replaces a default from cookiecutter.json.
+
+    Options:
+      --no-input                  Do not ask; use the defaults
+      -o, --output-dir DIR        Folder to create the project in (default: .)
+      --directory DIR             Folder inside TEMPLATE that holds cookiecutter.json
+      -f, --overwrite-if-exists   Write into a project folder that already exists
+      -s, --skip-if-file-exists   Keep files that already exist (use with -f)
+      --accept-hooks yes|ask|no   Run the template's own scripts (default: no)
+      --keep-project-on-failure   Do not remove a half-written project
+      --default-config            Accepted; this program never reads a config file
+      -V, --version               Show the version
+      -h, --help                  Show this help
+    """
+
+@derive(Copy, Eq)
+pub enum Consent {
+    Yes
+    Ask
+    No
+}
+
+pub struct Extra {
+    pub key: str
+    pub value: str
+}
+
+pub struct Options {
+    pub template: str = ""
+    pub extra: Vec<Extra> = []
+    pub no_input: bool = false
+    pub output: str = "."
+    pub directory: str = ""
+    pub overwrite: bool = false
+    pub skip: bool = false
+    pub hooks: Consent = .No
+    pub keep: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+pub fn read_options(args: Vec<str>) -> Options fails { Fault } {
+    let o = Options {}
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if plain || arg == "-" || !arg.starts_with("-") {
+            operand(mut o, arg)?
+            continue
+        }
+        if arg == "--" {
+            plain = true
+            continue
+        }
+        let name = arg.clone()
+        let value: Option<str> = .None
+        if arg.starts_with("--") {
+            if (try arg.find("=")).ok() is .Some(eq) {
+                name = arg[0..eq].clone()
+                value = .Some(arg[eq + 1..].clone())
+            }
+        } else if arg.len() > 2 && arg.is_char_boundary(2) {
+            name = arg[0..2].clone()
+            if name == "-o" {
+                value = .Some(arg[2..].clone())
+            } else {
+                for j in 1..arg.len() {
+                    if !arg.is_char_boundary(j) || !arg.is_char_boundary(j + 1) || !flag_option(mut o, "-${arg[j..j + 1]}") { fail fault("unknown option '$arg'") }
+                }
+                continue
+            }
+        }
+        if name == "-o" || name == "--output-dir" || name == "--directory" || name == "--accept-hooks" {
+            if value.is_none() {
+                if i >= args.len() { fail fault("the option '$name' needs a value") }
+                value = .Some(args[i].clone())
+                i += 1
+            }
+            let given = value ?? ""
+            if name == "--directory" {
+                o.directory = given
+            } else if name == "--accept-hooks" {
+                o.hooks = if given == "yes" { .Yes } else if given == "ask" { .Ask } else if given == "no" { .No } else { fail fault("--accept-hooks takes yes, ask or no") }
+            } else {
+                o.output = if given.is_empty() { "." } else { given }
+            }
+            continue
+        }
+        for other in ["-c", "--checkout", "-v", "--verbose", "--replay", "--replay-file", "--config-file", "--debug-file", "-l", "--list-installed"] {
+            if name == other { fail fault("the option '$name' of Cookiecutter is not supported") }
+        }
+        if value.is_some() || !flag_option(mut o, name) { fail fault("unknown option '$arg'") }
+    }
+    if o.template.is_empty() && !o.version { o.help = true }
+    o
+}
+
+priv fn flag_option(mut o: Options, name: str) -> bool {
+    if name == "--no-input" {
+        o.no_input = true
+    } else if name == "-f" || name == "--overwrite-if-exists" {
+        o.overwrite = true
+    } else if name == "-s" || name == "--skip-if-file-exists" {
+        o.skip = true
+    } else if name == "--keep-project-on-failure" {
+        o.keep = true
+    } else if name == "-V" || name == "--version" {
+        o.version = true
+    } else if name == "-h" || name == "--help" {
+        o.help = true
+    } else {
+        return name == "--default-config"
+    }
+    true
+}
+
+priv fn operand(mut o: Options, arg: str) fails { Fault } {
+    if o.template.is_empty() {
+        o.template = arg.clone()
+        return
+    }
+    let eq = arg.find("=") catch { _ => fail fault("'$arg' does not have the form key=value") }
+    o.extra.push(Extra { key: arg[0..eq].clone(), value: arg[eq + 1..].clone() })
+}
