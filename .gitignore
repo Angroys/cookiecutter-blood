@@ -1,0 +1,9 @@
+/cookiecutter-blood
+/target/
+/.blood/
+*.o
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

@@ -1,0 +1,512 @@
+/// Works out expressions and writes what a template prints.
+namespace cutter
+
+pub struct Var {
+    pub name: str
+    pub value: Value
+}
+
+/// The variables in reach and where `include` looks. `base` is where the innermost scope starts.
+pub struct Env {
+    pub vars: Vec<Var>
+    pub base: u64 = 0
+    pub trim: Trim
+    /// Folders that `include` searches, in order; none means `include` is refused.
+    pub dirs: Vec<str> = []
+    /// The folder no included file may lie outside of.
+    pub root: str = ""
+    pub depth: u64 = 0
+}
+
+/// The longest text or list one operator may build.
+priv const MAX_BUILD: u64 = 10_000_000
+
+priv fn find_var(env: Env, name: str) -> Option<view Value> {
+    let i = env.vars.len()
+    while i > 0 {
+        i -= 1
+        if env.vars[i].name == name { return .Some(env.vars[i].value) }
+    }
+    .None
+}
+
+/// Assigns in the innermost scope, as `{% set %}` does.
+pub fn Env.assign(mut env: Env, name: str, move value: Value) {
+    let i = env.vars.len()
+    while i > env.base {
+        i -= 1
+        if env.vars[i].name == name {
+            env.vars[i].value = value
+            return
+        }
+    }
+    env.vars.push(Var { name: name.clone(), value: move value })
+}
+
+/// Names that Python finds on a dictionary before it looks at the keys.
+priv fn dict_attribute(name: str) -> bool {
+    for x in ["clear", "copy", "fromkeys", "get", "items", "keys", "move_to_end", "pop", "popitem", "setdefault", "update", "values"] {
+        if x == name { return true }
+    }
+    name.starts_with("__") && name.ends_with("__")
+}
+
+/// Borrows a variable, or an entry reached with dots, without copying what holds it.
+priv fn place(t: Template, id: u64, env: Env) -> Option<view Value> {
+    match t.exprs[id] {
+        .Name { name } => find_var(env, name)
+        .Attr { of, name } => {
+            if dict_attribute(name) { return .None }
+            if place(t, of, env) is .Some(held) { return held.entry(name) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn attribute(v: Value, name: str) -> Value fails { Fault } {
+    match v {
+        .Undefined { name: gone, .. } => fail undefined_fault(gone)
+        .Dict { .. } => {
+            if dict_attribute(name) { fail fault("using the method '$name' without calling it is not supported") }
+            if v.entry(name) is .Some(found) { return found.to_owned() }
+            Value.Undefined { name: name.clone(), soft: false }
+        }
+        .Loop { index, len } => {
+            if name == "index" { return Value.Int((index + 1).to_i64()) }
+            if name == "index0" { return Value.Int(index.to_i64()) }
+            if name == "revindex" { return Value.Int((len - index).to_i64()) }
+            if name == "revindex0" { return Value.Int((len - index - 1).to_i64()) }
+            if name == "first" { return Value.Bool(index == 0) }
+            if name == "last" { return Value.Bool(index + 1 == len) }
+            if name == "length" { return Value.Int(len.to_i64()) }
+            fail fault("loop.$name is not supported")
+        }
+        _ => fail fault("${v.type_name()} has no attribute '$name' here")
+    }
+}
+
+/// Turns a Python index into a position, or nothing when it is out of range.
+priv fn position(n: i64, len: u64) -> Option<u64> {
+    let size = len.to_i64()
+    let at = if n < 0 { n + size } else { n }
+    if at < 0 || at >= size { return .None }
+    .Some(at.to_u64())
+}
+
+priv fn item(v: Value, key: Value) -> Value fails { Fault } {
+    if key is .Undefined { name, .. } { fail undefined_fault(name) }
+    if v is .Undefined { name, .. } { fail undefined_fault(name) }
+    if v is .Dict { .. } {
+        let .Str(name) = key else { fail fault("a dictionary key must be a string here, not ${key.type_name()}") }
+        if v.entry(name) is .Some(found) { return found.to_owned() }
+        if dict_attribute(name) { fail fault("the missing key '$name' is also a Python method, which is not supported") }
+        return Value.Undefined { name: name.clone(), soft: false }
+    }
+    let .Some(n) = key.whole() else { fail fault("${v.type_name()} cannot be indexed with ${key.type_name()}") }
+    if v is .Seq { items, shape } {
+        if shape == Shape.View { fail fault("indexing a Python view or range is not supported; add the list filter") }
+        if position(n, items.len()) is .Some(at) { return items[at].clone() }
+        return Value.Undefined { name: "item $n", soft: false }
+    }
+    if v is .Str { s } {
+        let .Some(at) = position(n, s.char_count()) else { return Value.Undefined { name: "character $n", soft: false } }
+        let from = char_offset(s, at)
+        return Value.Str(s[from..from + std.text.decode_char(s, from).len].clone())
+    }
+    fail fault("${v.type_name()} cannot be indexed")
+}
+
+/// Clamps one side of a slice, as Python does.
+priv fn slice_side(t: Template, id: Option<u64>, env: Env, len: u64, fallback: u64) -> u64 fails { Fault } {
+    let .Some(e) = id else { return fallback }
+    let v = eval(t, e, env)?
+    if v is .None { return fallback }
+    let .Some(n) = v.whole() else { fail fault("a slice needs whole numbers, not ${v.type_name()}") }
+    let size = len.to_i64()
+    let at = if n < 0 { n + size } else { n }
+    if at < 0 { return 0 }
+    if at > size { return len }
+    at.to_u64()
+}
+
+priv fn given(t: Template, args: Args, env: Env) -> Given fails { Fault } {
+    let out = Given { plain: [], names: [], named: [] }
+    for id in args.plain { out.plain.push(eval(t, id, env)?) }
+    for a in args.named {
+        for n in out.names {
+            if n == a.name { fail fault("the argument '$n' is given twice") }
+        }
+        out.names.push(a.name.clone())
+        out.named.push(eval(t, a.expr, env)?)
+    }
+    out
+}
+
+priv fn overflow() -> Fault { fault("the result is too large") }
+
+priv fn repeat(a: Value, n: i64) -> Value fails { Fault } {
+    let times: u64 = if n > 0 { n.to_u64() } else { 0 }
+    if times > MAX_BUILD { fail overflow() }
+    if a is .Str { s } {
+        if s.len() * times > MAX_BUILD { fail overflow() }
+        return Value.Str(s.repeat(times))
+    }
+    if a is .Seq { items, shape } {
+        if shape != Shape.View {
+            if items.len() * times > MAX_BUILD / 10 { fail overflow() }
+            let out: Vec<Value> = []
+            for _ in 0..times {
+                for x in items { out.push(x.clone()) }
+            }
+            return Value.Seq { items: move out, shape }
+        }
+    }
+    fail fault("cannot multiply ${a.type_name()}")
+}
+
+priv fn binary(op: BinOp, a: Value, b: Value) -> Value fails { Fault } {
+    if a is .Undefined { name, .. } { fail undefined_fault(name) }
+    if b is .Undefined { name, .. } { fail undefined_fault(name) }
+    if a is .Float { .. } || b is .Float { .. } { fail fault("arithmetic on decimal numbers is not supported") }
+    if a.whole() is .Some(x) {
+        if b.whole() is .Some(y) {
+            return Value.Int(match op {
+                .Add => std.i64.checked_add(x, y) catch { _ => fail overflow() }
+                .Sub => std.i64.checked_sub(x, y) catch { _ => fail overflow() }
+                .Mul => std.i64.checked_mul(x, y) catch { _ => fail overflow() }
+                .FloorDiv => int_div(x, y)?
+                .Mod => int_mod(x, y)?
+            })
+        }
+    }
+    if op == BinOp.Mul {
+        if b.whole() is .Some(n) { return repeat(a, n)? }
+        if a.whole() is .Some(n) { return repeat(b, n)? }
+    }
+    if op == BinOp.Mod && a is .Str { .. } { fail fault("formatting with '%' is not supported; use '~'") }
+    if op == BinOp.Add {
+        if a is .Str { s } {
+            if b is .Str { s: tail } {
+                let out = s.clone()
+                out.push(tail)
+                return Value.Str(out)
+            }
+        }
+        if a is .Seq { items: xs, shape: p } {
+            if b is .Seq { items: ys, shape: q } {
+                if p == q && p != Shape.View {
+                    let out = xs.clone()
+                    for y in ys { out.push(y.clone()) }
+                    return Value.Seq { items: move out, shape: p }
+                }
+            }
+        }
+    }
+    fail fault("this operator does not work on ${a.type_name()} and ${b.type_name()}")
+}
+
+priv fn compared(op: CmpOp, a: Value, b: Value) -> bool fails { Fault } {
+    match op {
+        .Eq => a.same(b)?
+        .Ne => !a.same(b)?
+        .In => b.holds(a)?
+        .NotIn => !b.holds(a)?
+        .Lt => a.order(b)? is .Less
+        .Gt => a.order(b)? is .Greater
+        .Le => !(a.order(b)? is .Greater)
+        .Ge => !(a.order(b)? is .Less)
+    }
+}
+
+priv fn range(a: Given) -> Value fails { Fault } {
+    if a.names.len() > 0 || a.plain.is_empty() || a.plain.len() > 3 { fail fault("range takes one to three plain numbers") }
+    let n: Vec<i64> = []
+    for v in a.plain {
+        let .Some(x) = v.whole() else { fail fault("range needs whole numbers, not ${v.type_name()}") }
+        if x > 1_000_000_000 || x < -1_000_000_000 { fail overflow() }
+        n.push(x)
+    }
+    let at: i64 = if n.len() > 1 { n[0] } else { 0 }
+    let end: i64 = if n.len() > 1 { n[1] } else { n[0] }
+    let step: i64 = if n.len() > 2 { n[2] } else { 1 }
+    if step == 0 { fail fault("the step of range cannot be zero") }
+    let out: Vec<Value> = []
+    while (step > 0 && at < end) || (step < 0 && at > end) {
+        if out.len() >= MAX_BUILD / 10 { fail overflow() }
+        out.push(Value.Int(at))
+        at += step
+    }
+    Value.Seq { items: move out, shape: .View }
+}
+
+pub fn eval(t: Template, id: u64, env: Env) -> Value fails { Fault } {
+    match t.exprs[id] {
+        .Const { value } => value.clone()
+        .Name { name } => {
+            if find_var(env, name) is .Some(found) { return found.to_owned() }
+            if name == "range" { fail fault("using range without calling it is not supported") }
+            for x in ["dict", "lipsum", "cycler", "joiner", "namespace", "random_ascii_string", "uuid4", "self"] {
+                if x == name { fail fault("'$name' is not supported") }
+            }
+            Value.Undefined { name: name.clone(), soft: false }
+        }
+        .Attr { of, name } => {
+            if place(t, id, env) is .Some(found) { return found.to_owned() }
+            if place(t, of, env) is .Some(held) { return attribute(held, name)? }
+            attribute(eval(t, of, env)?, name)?
+        }
+        .Item { of, key } => {
+            let k = eval(t, key, env)?
+            if place(t, of, env) is .Some(held) { return item(held, k)? }
+            item(eval(t, of, env)?, k)?
+        }
+        .Slice { of, from, to } => {
+            let v = eval(t, of, env)?
+            if v is .Undefined { name, .. } { fail undefined_fault(name) }
+            if v is .Str { s } {
+                let len = s.char_count()
+                let a = slice_side(t, from, env, len, 0)?
+                let b = slice_side(t, to, env, len, len)?
+                if a >= b { return Value.Str("") }
+                return Value.Str(s[char_offset(s, a)..char_offset(s, b)].clone())
+            }
+            if v is .Seq { items, shape } {
+                if shape == Shape.View { fail fault("slicing a Python view or range is not supported; add the list filter") }
+                let a = slice_side(t, from, env, items.len(), 0)?
+                let b = slice_side(t, to, env, items.len(), items.len())?
+                let out: Vec<Value> = []
+                for i in a..std.num.max(a, b) { out.push(items[i].clone()) }
+                return Value.Seq { items: move out, shape }
+            }
+            fail fault("${v.type_name()} cannot be sliced")
+        }
+        .Range { args } => range(given(t, args, env)?)?
+        .Method { of, name, args } => {
+            let a = given(t, args, env)?
+            if place(t, of, env) is .Some(held) { return call_method(held, name, a)? }
+            call_method(eval(t, of, env)?, name, a)?
+        }
+        .Filter { of, name, args } => {
+            let v = eval(t, of, env)?
+            apply_filter(name, v, given(t, args, env)?)?
+        }
+        .Test { of, name, args } => {
+            let v = eval(t, of, env)?
+            Value.Bool(apply_test(name, v, given(t, args, env)?)?)
+        }
+        .Neg { of } => {
+            let v = eval(t, of, env)?
+            if v is .Float { text } { return Value.Float(if text.starts_with("-") { text[1..].clone() } else { "-$text" }) }
+            binary(.Sub, Value.Int(0), v)?
+        }
+        .Pos { of } => {
+            let v = eval(t, of, env)?
+            if v is .Float { .. } { return v }
+            binary(.Add, Value.Int(0), v)?
+        }
+        .Not { of } => Value.Bool(!eval(t, of, env)?.truth()?)
+        .Both { a, b } => {
+            let x = eval(t, a, env)?
+            if x.truth()? { eval(t, b, env)? } else { x }
+        }
+        .Either { a, b } => {
+            let x = eval(t, a, env)?
+            if x.truth()? { x } else { eval(t, b, env)? }
+        }
+        .Bin { op, a, b } => binary(op, eval(t, a, env)?, eval(t, b, env)?)?
+        .Join { parts } => {
+            let out: str = ""
+            for p in parts { eval(t, p, env)?.print(mut out)? }
+            Value.Str(out)
+        }
+        .Compare { first, rest } => {
+            let a = eval(t, first, env)?
+            for part in rest {
+                let b = eval(t, part.right, env)?
+                if !compared(part.op, a, b)? { return Value.Bool(false) }
+                a = b
+            }
+            Value.Bool(true)
+        }
+        .Choose { cond, yes, no } => {
+            if eval(t, cond, env)?.truth()? { return eval(t, yes, env)? }
+            if no is .Some(other) { return eval(t, other, env)? }
+            Value.Undefined { name: "the value of an if without else", soft: true }
+        }
+        .Seq { items, shape } => {
+            let out: Vec<Value> = []
+            for i in items { out.push(eval(t, i, env)?) }
+            Value.Seq { items: move out, shape }
+        }
+        .Dict { keys, values } => {
+            let names: Vec<str> = []
+            let held: Vec<Value> = []
+            for i in 0..keys.len() {
+                let k = eval(t, keys[i], env)?
+                let .Str(name) = k else { fail fault("a dictionary key must be a string here, not ${k.type_name()}") }
+                dict_put(mut names, mut held, name, eval(t, values[i], env)?)
+            }
+            Value.Dict { keys: move names, values: move held, raw: false }
+        }
+    }
+}
+
+priv fn store(mut env: Env, names: Vec<str>, unpack: bool, move value: Value) fails { Fault } {
+    if !unpack {
+        env.assign(names[0], move value)
+        return
+    }
+    let parts = value.elements()?
+    if parts.len() != names.len() { fail fault("cannot unpack ${parts.len()} values into ${names.len()} names") }
+    for i in 0..names.len() { env.assign(names[i], parts[i].clone()) }
+}
+
+priv fn leave(mut env: Env, vars: u64, base: u64) {
+    env.vars.truncate(vars)
+    env.base = base
+}
+
+/// Writes block `id`. A failure carries the line of the statement it happened in.
+pub fn run_block(t: Template, id: u64, mut env: Env, mut out: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    for i in 0..t.blocks[id].len() {
+        let line = t.blocks[id][i].line
+        run_stmt(t, t.blocks[id][i].kind, mut env, mut out) catch {
+            Fault { msg, line: known_line } => fail Fault { msg, line: if known_line == 0 { line } else { known_line } }
+        }
+    }
+}
+
+priv fn run_stmt(t: Template, s: StmtKind, mut env: Env, mut out: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    match s {
+        .Text { text } => out.push(text)
+        .Print { expr } => {
+            if place(t, expr, env) is .Some(found) {
+                found.print(mut out)?
+            } else {
+                eval(t, expr, env)?.print(mut out)?
+            }
+        }
+        .If { branches, last } => {
+            for b in branches {
+                if eval(t, b.cond, env)?.truth()? {
+                    run_block(t, b.body, mut env, mut out)?
+                    return
+                }
+            }
+            if last is .Some(body) { run_block(t, body, mut env, mut out)? }
+        }
+        .For { names, unpack, over, when, body, empty } => {
+            let items = eval(t, over, env)?.elements()?
+            let vars = env.vars.len()
+            let base = env.base
+            if when is .Some(cond) {
+                let kept: Vec<Value> = []
+                for x in items {
+                    env.base = vars
+                    store(mut env, names, unpack, x.clone())?
+                    if eval(t, cond, env)?.truth()? { kept.push(x.clone()) }
+                    leave(mut env, vars, base)
+                }
+                items = kept
+            }
+            let len = items.len()
+            for i in 0..len {
+                env.base = vars
+                store(mut env, names, unpack, items[i].clone())?
+                env.vars.push(Var { name: "loop", value: Value.Loop { index: i, len } })
+                run_block(t, body, mut env, mut out)?
+                leave(mut env, vars, base)
+            }
+            if len == 0 {
+                if empty is .Some(other) {
+                    env.base = vars
+                    run_block(t, other, mut env, mut out)?
+                    leave(mut env, vars, base)
+                }
+            }
+        }
+        .Set { names, unpack, expr } => store(mut env, names, unpack, eval(t, expr, env)?)?
+        .Capture { name, body } => {
+            let vars = env.vars.len()
+            let base = env.base
+            env.base = vars
+            let text: str = ""
+            run_block(t, body, mut env, mut text)?
+            leave(mut env, vars, base)
+            env.assign(name, Value.Str(text))
+        }
+        .Include { expr, optional } => include(eval(t, expr, env)?, optional, mut env, mut out)?
+        .Now { zone, format } => {
+            let where_to = eval(t, zone, env)?.text()?
+            let how: str = "%Y-%m-%d"
+            if format is .Some(f) {
+                let v = eval(t, f, env)?
+                if !(v is .None) { how = v.text()? }
+            }
+            let now = std.sys.Clock.wall()
+            let at = if where_to == "utc" || where_to == "UTC" {
+                std.time.utc(now)
+            } else if where_to == "local" {
+                std.time.local(now) catch { std.sys.IoError { .. } => fail fault("cannot read the local time zone") }
+            } else {
+                fail fault("the time zone '$where_to' is not supported; use 'utc' or 'local'")
+            }
+            out.push(strftime(at, how)?)
+        }
+    }
+}
+
+/// Writes another template from the search folders; it sees the variables here and keeps its own.
+priv fn include(name: Value, optional: bool, mut env: Env, mut out: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if name is .Undefined { name: gone, .. } { fail undefined_fault(gone) }
+    let .Str(file) = name else { fail fault("include needs one file name") }
+    if env.dirs.is_empty() { fail fault("include is not supported here") }
+    for part in file.split("/") {
+        if part == ".." { fail fault("include refuses the path '$file'") }
+    }
+    if env.depth >= 20 { fail fault("includes nest too deeply") }
+    for dir in env.dirs {
+        let path = std.path.join(dir, strip_text(file, .Some("/"), true, false))
+        let real = inside(env.root, path)? ?? ""
+        if real.is_empty() { continue }
+        let text = std.sys.Fs.read_text(real) catch {
+            std.sys.IoError { kind, .. } => fail fault("cannot read '$file': $kind")
+            std.Malformed { .. } => fail fault("'$file' is not UTF-8 text")
+        }
+        let vars = env.vars.len()
+        let base = env.base
+        env.base = vars
+        env.depth += 1
+        run_text(text, mut env, mut out) catch {
+            Fault { msg, line } => fail Fault { msg: if line == 0 { msg } else { "$file:$line: $msg" } }
+        }
+        env.depth -= 1
+        leave(mut env, vars, base)
+        return
+    }
+    if !optional { fail fault("the included file '$file' does not exist") }
+}
+
+/// The real path of `path`, nothing when it is missing, and a failure when a link leads out of `root`.
+pub fn inside(root: str, path: str) -> Option<str> needs { std.sys.Fs } fails { Fault } {
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { kind, .. } => fail fault("cannot read '$path': $kind") }
+    if !there { return .None }
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => fail fault("cannot read '$path': $kind") }
+    if real != root && !real.starts_with(if root == "/" { "/" } else { "$root/" }) { fail fault("'$path' leads outside the template") }
+    .Some(real)
+}
+
+/// Parses and writes `src`.
+pub fn run_text(src: str, mut env: Env, mut out: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let t = parse(src, env.trim)?
+    run_block(t, t.root, mut env, mut out)?
+}
+
+/// Renders a short text, such as a file name or a default.
+pub fn render(src: str, mut env: Env) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if !has_tags(src) && !src.contains("\r") { return src.clone() }
+    let out: str = ""
+    run_text(src, mut env, mut out)?
+    out
+}

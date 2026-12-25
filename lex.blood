@@ -1,0 +1,342 @@
+/// Splits a template into text and tokens, with the whitespace rules of Jinja2.
+namespace cutter
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Text
+    PrintBegin
+    PrintEnd
+    BlockBegin
+    BlockEnd
+    Name
+    Str
+    Int
+    Float
+    Op
+    End
+}
+
+pub struct Token {
+    pub kind: Kind
+    pub text: str
+    pub line: u64
+}
+
+/// The two whitespace settings a template may turn on in `_jinja2_env_vars`.
+@derive(Copy)
+pub struct Trim {
+    pub blocks: bool = false
+    pub lstrip: bool = false
+}
+
+/// What Python's `str.strip` removes.
+pub fn is_space(c: std.text.Char) -> bool { std.text.is_whitespace(c) || (c >= 28 && c <= 31) }
+
+/// Where `s[from..to]` ends without its trailing whitespace.
+pub fn rstrip_end(s: str, from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from {
+        let start = std.text.char_start_before(s, end)
+        if !is_space(std.text.decode_char(s, start).c) { break }
+        end = start
+    }
+    end
+}
+
+/// The first place at or after `from` that is not whitespace.
+pub fn lstrip_from(s: str, from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to {
+        let d = std.text.decode_char(s, at)
+        if !is_space(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+priv struct Lexer {
+    priv src: str
+    priv at: u64 = 0
+    priv line: u64 = 1
+    priv counted: u64 = 0
+    priv trim: Trim
+    priv line_start: bool = true
+    priv out: Vec<Token>
+}
+
+priv fn line_at(mut lx: Lexer, at: u64) -> u64 {
+    let b: [u8] = lx.src
+    let line = lx.line
+    let i = lx.counted
+    while i < at {
+        if b[i] == '\n' { line += 1 }
+        i += 1
+    }
+    lx.line = line
+    lx.counted = i
+    line
+}
+
+priv fn lex_fault(mut lx: Lexer, at: u64, msg: str) -> Fault {
+    Fault { msg: msg.clone(), line: line_at(mut lx, at) }
+}
+
+priv fn put(mut lx: Lexer, kind: Kind, from: u64, to: u64) {
+    let line = line_at(mut lx, from)
+    lx.out.push(Token { kind, text: lx.src[from..to].clone(), line })
+}
+
+/// Pushes the text before a tag, cut as its sign and `lstrip_blocks` ask.
+priv fn put_text(mut lx: Lexer, from: u64, to: u64, sign: u8, print: bool) {
+    let end = to
+    if sign == '-' {
+        end = rstrip_end(lx.src, from, to)
+    } else if sign != '+' && lx.trim.lstrip && !print {
+        let b: [u8] = lx.src
+        let bol = to
+        while bol > from && b[bol - 1] != '\n' { bol -= 1 }
+        if (bol > from || lx.line_start) && lstrip_from(lx.src, bol, to) == to { end = bol }
+    }
+    if end > from { put(mut lx, .Text, from, end) }
+}
+
+/// Moves past the end of a tag that stops at `at`, dropping what follows as its sign asks.
+priv fn close_tag(mut lx: Lexer, at: u64, sign: u8, print: bool) {
+    let b: [u8] = lx.src
+    let n = b.len()
+    let next = at
+    if sign == '-' {
+        next = lstrip_from(lx.src, at, n)
+    } else if sign != '+' && !print && lx.trim.blocks && at < n && b[at] == '\n' {
+        next = at + 1
+    }
+    lx.line_start = next > 0 && b[next - 1] == '\n'
+    lx.at = next
+}
+
+priv fn sign_at(b: [u8], at: u64) -> u8 {
+    if at < b.len() && (b[at] == '-' || b[at] == '+') { b[at] } else { 0 }
+}
+
+/// Reads `word` and the end of its tag at `at` (after `{%` and its sign).
+/// Answers where the tag ends and its closing sign.
+priv fn lone_word(s: str, at: u64, word: str) -> Option<(u64, u8)> {
+    let b: [u8] = s
+    let n = b.len()
+    let i = lstrip_from(s, at, n)
+    if !s.matches_at(i, word) { return .None }
+    i = lstrip_from(s, i + word.len(), n)
+    let sign = sign_at(b, i)
+    if sign != 0 { i += 1 }
+    if !s.matches_at(i, "%}") { return .None }
+    .Some((i + 2, sign))
+}
+
+priv fn raw_block(mut lx: Lexer, from: u64, open: u64) fails { Fault } {
+    let i = from
+    while (try lx.src.find_from("{%", i)).ok() is .Some(tag) {
+        let sign = sign_at(lx.src, tag + 2)
+        let word = if sign == 0 { tag + 2 } else { tag + 3 }
+        if lone_word(lx.src, word, "endraw") is .Some(end) {
+            put_text(mut lx, from, tag, sign, false)
+            close_tag(mut lx, end.0, end.1, false)
+            return
+        }
+        i = tag + 2
+    }
+    fail lex_fault(mut lx, open, "a raw block is never closed")
+}
+
+priv fn comment(mut lx: Lexer, from: u64, open: u64) fails { Fault } {
+    let end = lx.src.find_from("#}", from) catch { _ => fail lex_fault(mut lx, open, "a comment is never closed") }
+    let sign: u8 = if end > from { sign_at(lx.src, end - 1) } else { 0 }
+    close_tag(mut lx, end + 2, sign, false)
+}
+
+priv fn normal_newlines(src: str) -> str {
+    if !src.contains("\r") { return src.clone() }
+    src.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+pub fn has_tags(s: str) -> bool { s.contains("{{") || s.contains("{%") || s.contains("{#") }
+
+/// Splits `src`; every line ending becomes `\n` first, as Jinja2 does.
+pub fn tokenize(src: str, trim: Trim) -> Vec<Token> fails { Fault } {
+    let lx = Lexer { src: normal_newlines(src), trim, out: [] }
+    let n = lx.src.len()
+    loop {
+        let from = lx.at
+        let open = from
+        let found = false
+        while (try lx.src.find_from("{", open)).ok() is .Some(brace) {
+            open = brace
+            let next: u8 = if brace + 1 < n { lx.src.byte(brace + 1) } else { 0 }
+            if next == '{' || next == '%' || next == '#' {
+                found = true
+                break
+            }
+            open = brace + 1
+        }
+        if !found {
+            if from < n { put(mut lx, .Text, from, n) }
+            break
+        }
+        let mark = lx.src.byte(open + 1)
+        let sign = sign_at(lx.src, open + 2)
+        let inner = if sign == 0 { open + 2 } else { open + 3 }
+        put_text(mut lx, from, open, sign, mark == '{')
+        lx.line_start = false
+        if mark == '#' {
+            comment(mut lx, inner, open)?
+        } else if mark == '{' {
+            put(mut lx, .PrintBegin, open, open + 2)
+            tag_tokens(mut lx, inner, open, true)?
+        } else {
+            let raw = lone_word(lx.src, inner, "raw")
+            if raw is .Some(end) && end.1 != '+' {
+                close_tag(mut lx, end.0, if end.1 == '-' { '-' } else { '+' }, false)
+                raw_block(mut lx, lx.at, open)?
+            } else {
+                put(mut lx, .BlockBegin, open, open + 2)
+                tag_tokens(mut lx, inner, open, false)?
+            }
+        }
+    }
+    put(mut lx, .End, n, n)
+    lx.out.clone()
+}
+
+priv fn is_name_byte(c: u8) -> bool { c == '_' || std.text.is_ascii_alnum(c) }
+
+/// Reads the tokens of one tag up to its end.
+priv fn tag_tokens(mut lx: Lexer, from: u64, open: u64, print: bool) fails { Fault } {
+    let src = lx.src.clone()
+    let b: [u8] = src
+    let n = b.len()
+    let close = if print { "}}" } else { "%}" }
+    let nest: Vec<u8> = []
+    let at = from
+    loop {
+        at = lstrip_from(src, at, n)
+        if at >= n { fail lex_fault(mut lx, open, "a tag is never closed") }
+        let c = b[at]
+        if nest.is_empty() {
+            let sign: u8 = if c == '-' || (c == '+' && !print) { c } else { 0 }
+            let end = if sign == 0 { at } else { at + 1 }
+            if src.matches_at(end, close) {
+                put(mut lx, if print { .PrintEnd } else { .BlockEnd }, at, end + 2)
+                close_tag(mut lx, end + 2, sign, print)
+                return
+            }
+        }
+        if std.text.is_ascii_digit(c) {
+            at = number_token(mut lx, src, at)?
+        } else if is_name_byte(c) {
+            let end = at
+            while end < n && is_name_byte(b[end]) { end += 1 }
+            if end < n && b[end] >= 128 { fail lex_fault(mut lx, at, "names with characters outside ASCII are not supported") }
+            put(mut lx, .Name, at, end)
+            at = end
+        } else if c == '"' || c == '\'' {
+            at = string_token(mut lx, src, at)?
+        } else {
+            let two = if at + 2 <= n && std.text.is_char_boundary(src, at + 2) && c < 128 { src[at..at + 2] } else { "" }
+            if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "//" || two == "**" {
+                put(mut lx, .Op, at, at + 2)
+                at += 2
+                continue
+            }
+            if c >= 128 || !"+-*/%~<>=.,:|()[]{}".contains(src[at..at + 1]) {
+                let d = std.text.decode_char(src, at)
+                fail lex_fault(mut lx, at, "unexpected character '${src[at..at + d.len]}'")
+            }
+            if c == '(' || c == '[' || c == '{' { nest.push(c) }
+            if c == ')' || c == ']' || c == '}' {
+                let want: u8 = if c == ')' { '(' } else if c == ']' { '[' } else { '{' }
+                let top = (try nest.pop()).ok() ?? 0
+                if top != want { fail lex_fault(mut lx, at, "unexpected '${src[at..at + 1]}'") }
+            }
+            put(mut lx, .Op, at, at + 1)
+            at += 1
+        }
+    }
+}
+
+priv fn number_token(mut lx: Lexer, src: str, from: u64) -> u64 fails { Fault } {
+    let b: [u8] = src
+    let n = b.len()
+    let at = from
+    while at < n && std.text.is_ascii_digit(b[at]) { at += 1 }
+    let kind = Kind.Int
+    if at + 1 < n && b[at] == '.' && std.text.is_ascii_digit(b[at + 1]) {
+        kind = Kind.Float
+        at += 1
+        while at < n && std.text.is_ascii_digit(b[at]) { at += 1 }
+    }
+    let odd = at < n && is_name_byte(b[at])
+    if odd || (kind == Kind.Int && at > from + 1 && b[from] == '0') {
+        fail lex_fault(mut lx, from, "this way of writing a number is not supported")
+    }
+    put(mut lx, kind, from, at)
+    at
+}
+
+priv fn hex_value(b: [u8], from: u64, len: u64) -> Option<u32> {
+    if from + len > b.len() { return .None }
+    let v: u32 = 0
+    for i in from..(from + len) {
+        let c = b[i]
+        let d: u8 = if std.text.is_ascii_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+/// Reads a string literal and its escapes.
+priv fn string_token(mut lx: Lexer, src: str, from: u64) -> u64 fails { Fault } {
+    let b: [u8] = src
+    let n = b.len()
+    let quote = b[from]
+    let out: str = ""
+    let at = from + 1
+    let plain = at
+    loop {
+        if at >= n { fail lex_fault(mut lx, from, "a string is never closed") }
+        let c = b[at]
+        if c == quote { break }
+        if c != '\\' {
+            at += 1
+            continue
+        }
+        out.push(src[plain..at])
+        if at + 1 >= n { fail lex_fault(mut lx, from, "a string is never closed") }
+        let e = b[at + 1]
+        at += 2
+        if e == 'n' {
+            out.push("\n")
+        } else if e == 't' {
+            out.push("\t")
+        } else if e == 'r' {
+            out.push("\r")
+        } else if e == '\\' || e == '\'' || e == '"' {
+            out.push(src[at - 1..at])
+        } else if e == 'x' || e == 'u' {
+            let len: u64 = if e == 'x' { 2 } else { 4 }
+            let .Some(c32) = hex_value(b, at, len) else { fail lex_fault(mut lx, from, "a string holds a broken escape") }
+            if c32 >= 55296 && c32 < 57344 { fail lex_fault(mut lx, from, "surrogate escapes are not supported") }
+            out.push_scalar(c32)
+            at += len
+        } else if std.text.is_ascii_digit(e) || e == '\n' || e == 'N' || e == 'U' || e == 'a' || e == 'b' || e == 'f' || e == 'v' {
+            fail lex_fault(mut lx, from, "this string escape is not supported")
+        } else {
+            // Python keeps the backslash of an escape it does not know.
+            out.push("\\")
+            at -= 1
+        }
+        plain = at
+    }
+    out.push(src[plain..at])
+    let line = line_at(mut lx, from)
+    lx.out.push(Token { kind: .Str, text: out, line })
+    at + 1
+}

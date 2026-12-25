@@ -1,0 +1,184 @@
+/// `cookiecutter-blood`: creates a project from a local Cookiecutter template.
+namespace cutter
+
+/// Whether `template` names a repository or an archive, which only the original can fetch.
+priv fn is_remote(template: str) -> bool {
+    template.contains("://") || template.starts_with("git@") || template.starts_with("gh:") || template.starts_with("gl:") || template.starts_with("bb:") || template.ends_with(".zip")
+}
+
+/// The template folder of this run and the folder nothing it links to may lie outside of.
+pub struct Source {
+    pub repo: str
+    pub root: str
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { kind, .. } => fail fault("cannot read '$path': $kind") }
+}
+
+priv fn real_path(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => fail fault("cannot read '$path': $kind") }
+}
+
+/// Finds the folder with `cookiecutter.json`.
+priv fn open_source(o: Options) -> Source needs { std.sys.Fs } fails { Fault } {
+    let config = std.path.join(o.template, "cookiecutter.json")
+    if !exists(o.template)? {
+        if is_remote(o.template) { fail fault("'${o.template}' is not a local folder; download the template first") }
+        fail fault("the template folder '${o.template}' does not exist")
+    }
+    let repo = o.template.clone()
+    if !o.directory.is_empty() {
+        for part in o.directory.split("/") {
+            if part == ".." { fail fault("refusing --directory '${o.directory}', which leaves the template folder") }
+        }
+        if o.directory.starts_with("/") { fail fault("--directory must be a folder inside the template") }
+        repo = std.path.join(o.template, o.directory)
+        config = std.path.join(repo, "cookiecutter.json")
+    }
+    if !exists(config)? { fail fault("'$repo' is not a template: it has no cookiecutter.json") }
+    let root = real_path(o.template)?
+    let _ = inside(root, repo)?
+    Source { repo, root }
+}
+
+/// The folder a template of templates picks, or nothing for a plain template.
+priv fn nested(fields: Fields, ask: bool, mut answers: Answers) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    if fields.get_view("templates") is .Some(v) {
+        let .Dict { keys, values, .. } = v else { fail fault("'templates' must be an object") }
+        if keys.is_empty() { fail fault("'templates' is empty") }
+        let labels: Vec<Value> = []
+        for i in 0..keys.len() {
+            let title = if values[i].entry("title") is .Some(t) { t.text()? } else { keys[i].clone() }
+            let about = if values[i].entry("description") is .Some(d) { d.text()? } else { keys[i].clone() }
+            labels.push(Value.Str(if title == about { title } else { "$title ($about)" }))
+        }
+        let pick: u64 = if ask { ask_choice(mut answers, labels, Value.None, "a template", "")? } else { 0 }
+        let .Some(path) = values[pick].entry("path") else { fail fault("the template '${keys[pick]}' has no path") }
+        return .Some(path.text()?)
+    }
+    if fields.get_view("template") is .Some(v) {
+        let one = Fields { keys: ["template"], values: [v.to_owned()] }
+        let got = settle(one, Sources { ask, trim: Trim {} }, mut answers)?
+        let .Some(pick) = got.get_view("template") else { fail fault("'template' is empty") }
+        let text = pick.text()?
+        let open = text.find("(") catch { _ => fail fault("the template '$text' names no folder in parentheses") }
+        let close = text.rfind(")") catch { _ => fail fault("the template '$text' names no folder in parentheses") }
+        if close <= open + 1 { fail fault("the template '$text' names no folder in parentheses") }
+        return .Some(text[open + 1..close].clone())
+    }
+    .None
+}
+
+priv fn load_fields(root: str, repo: str, extra: Vec<Extra>) -> Fields needs { std.sys.Fs } fails { Fault } {
+    let path = std.path.join(repo, "cookiecutter.json")
+    let real = inside(root, path)? ?? path
+    let text = std.sys.Fs.read_text(real) catch {
+        std.sys.IoError { kind, .. } => fail fault("cannot read '$path': $kind")
+        std.Malformed { .. } => fail fault("'$path' is not UTF-8 text")
+    }
+    let fields = read_fields(text, path)?
+    for e in extra { override_field(mut fields, e.key, e.value)? }
+    fields
+}
+
+/// Creates the project that `o` asks for.
+pub fn create(o: Options) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let source = open_source(o)?
+    let answers = Answers.new()
+    let consent = o.hooks == Consent.Yes
+    if o.hooks == Consent.Ask {
+        let said = answers.ask("Do you want to execute hooks? [y/N]: ")?
+        consent = yes_no(said) ?? false
+    }
+    let named = source.repo.clone()
+    let raw = load_fields(source.root, source.repo, o.extra)?
+    let hops: u64 = 0
+    while nested(raw, !o.no_input, mut answers)? is .Some(path) {
+        hops += 1
+        if hops > 20 { fail fault("the templates point at each other") }
+        if path.starts_with("/") { fail fault("refusing the absolute template path '$path'") }
+        let .Some(real) = inside(source.root, std.path.join(source.repo, path))? else { fail fault("the template folder '$path' does not exist") }
+        source.repo = real.clone()
+        named = real
+        raw = load_fields(source.root, source.repo, o.extra)?
+    }
+    let trim = template_settings(raw)?
+    let visible = Fields { keys: [], values: [] }
+    for i in 0..raw.keys.len() {
+        if !raw.keys[i].starts_with("_") { visible.put(raw.keys[i], raw.values[i].clone()) }
+    }
+    let fields = settle(raw, Sources { ask: !o.no_input, trim }, mut answers)?
+    let here = real_path(".")?
+    let output = std.path.normalize(if o.output.starts_with("/") { o.output.clone() } else { std.path.join(here, o.output) })
+    fields.put("_template", text_value(if hops > 0 { named } else { o.template }))
+    fields.put("_output_dir", text_value(output))
+    fields.put("_repo_dir", text_value(named))
+    fields.put("_checkout", Value.None)
+    if consent && find_hooks(source.repo, "pre_prompt")?.len() > 0 { fail fault("pre_prompt hooks are not supported") }
+    write_project(o, source, fields, visible, trim, output, consent)?
+}
+
+priv fn write_project(o: Options, source: Source, fields: Fields, visible: Fields, trim: Trim, output: str, consent: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let repo = real_path(source.repo)?
+    let folder = find_source(repo)?
+    let vars: Vec<Var> = [Var { name: "cookiecutter", value: fields.as_dict() }, Var { name: "_cookiecutter", value: visible.as_dict() }]
+    let inner = std.path.join(repo, folder)
+    let env = Env { vars: move vars, base: 2, trim, root: source.root.clone() }
+    let project = safe_path(render(folder, mut env) catch { Fault { msg, .. } => fail fault("cannot render the project folder '$folder': $msg") })?
+    env.dirs = [inner.clone(), std.path.join(repo, "templates")]
+    let copy_only: Vec<str> = []
+    if fields.get_view("_copy_without_render") is .Some(v) {
+        for x in v.elements()? { copy_only.push(x.text()?) }
+    }
+    let ending: Option<str> = .None
+    if fields.get_view("_new_lines") is .Some(v) {
+        if v.truth()? {
+            let text = v.text()?
+            if text != "\n" && text != "\r\n" && text != "\r" { fail fault("_new_lines must be \\n, \\r or \\r\\n") }
+            ending = .Some(text)
+        }
+    }
+    std.sys.Fs.make_dir_all(output) catch { std.sys.IoError { kind, .. } => fail fault("cannot make the folder '$output': $kind") }
+    let place = Place.at(real_path(output)?)
+    let target = if project.is_empty() { place.root.clone() } else { std.path.join(place.root, project) }
+    if target == inner || target.starts_with("$inner/") { fail fault("the project would be written into its own template") }
+    let there = exists(target)?
+    if there && !o.overwrite { fail fault("'$target' already exists; use -f to write into it") }
+    if !project.is_empty() { let _ = place.make_dir(project)? }
+    let job = Job { env: move env, place: move place, source: inner, project, copy_only: move copy_only, ending, overwrite: o.overwrite, skip: o.skip }
+    fill_project(mut job, repo, target, consent) catch {
+        Fault { msg, line } => {
+            if !there && !o.keep { std.sys.Fs.remove_tree(target) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("cookiecutter-blood: cannot remove '$target': $kind") } }
+            fail Fault { msg, line }
+        }
+    }
+    if !consent && (find_hooks(repo, "pre_prompt")?.len() + find_hooks(repo, "pre_gen_project")?.len() + find_hooks(repo, "post_gen_project")?.len() > 0) {
+        std.sys.Stdio.eprintln("cookiecutter-blood: this template has hooks, which were not run; use --accept-hooks=yes to run them")
+    }
+}
+
+priv fn fill_project(mut job: Job, repo: str, target: str, consent: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    if consent { run_hooks(repo, "pre_gen_project", target, mut job.env)? }
+    let source = job.source.clone()
+    write_folder(mut job, source, "", 0)?
+    if consent { run_hooks(repo, "post_gen_project", target, mut job.env)? }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let o = read_options(std.os.args())?
+        if o.version || o.help {
+            std.sys.Stdio.write_out(if o.version { "cookiecutter-blood $VERSION\n" } else { "$HELP\n" })?
+            return 0
+        }
+        create(o)?
+        0
+    } catch {
+        Fault { msg, .. } => {
+            std.sys.Stdio.eprintln("cookiecutter-blood: $msg")
+            1
+        }
+        std.sys.IoError { .. } => 1
+    }
+}

@@ -1,0 +1,461 @@
+/// The values a template can see, and how Python and Jinja2 show and compare them.
+namespace cutter
+
+/// Why the run stops. `line` is `0` until a template line is known.
+pub struct Fault {
+    pub msg: str
+    pub line: u64 = 0
+}
+
+/// How a sequence prints and compares: `[1]`, `(1,)`, or a Python view such as `dict.items()`.
+@derive(Copy, Eq)
+pub enum Shape {
+    List
+    Tuple
+    View
+}
+
+pub enum Value {
+    /// A missing variable. A `soft` one comes from `a if b` without an `else` and prints nothing.
+    Undefined { name: str, soft: bool }
+    None
+    Bool { on: bool }
+    Int { n: i64 }
+    /// Kept as Python prints it, see `float_text`.
+    Float { text: str }
+    Str { s: str }
+    Seq { items: Vec<Value>, shape: Shape }
+    /// `raw` marks an object that comes straight from the JSON file; Python prints those in a way
+    /// that depends on its version.
+    Dict { keys: Vec<str>, values: Vec<Value>, raw: bool }
+    /// The `loop` variable of a `for` block.
+    Loop { index: u64, len: u64 }
+}
+
+pub fn fault(msg: str) -> Fault { Fault { msg: msg.clone() } }
+
+pub fn text_value(s: str) -> Value { Value.Str(s.clone()) }
+
+pub fn list_value(move items: Vec<Value>) -> Value { Value.Seq { items: move items, shape: .List } }
+
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Undefined { .. } => "undefined"
+        .None => "None"
+        .Bool { .. } => "bool"
+        .Int { .. } => "int"
+        .Float { .. } => "float"
+        .Str { .. } => "str"
+        .Seq { shape, .. } => if shape == Shape.Tuple { "tuple" } else { "list" }
+        .Dict { .. } => "dict"
+        .Loop { .. } => "loop"
+    }
+}
+
+pub fn undefined_fault(name: str) -> Fault { fault("'$name' is undefined") }
+
+/// Borrows the value of `key` in a dict.
+pub fn Value.entry(v: Value, key: str) -> Option<view Value> {
+    if v is .Dict { keys, values, .. } {
+        for i in 0..keys.len() {
+            if keys[i] == key { return .Some(values[i]) }
+        }
+    }
+    .None
+}
+
+/// Sets `key`, keeping its place when it is already there, as a Python dict does.
+pub fn dict_put(mut keys: Vec<str>, mut values: Vec<Value>, key: str, move value: Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(move value)
+}
+
+/// Python's truth value.
+pub fn Value.truth(v: Value) -> bool fails { Fault } {
+    match v {
+        .Undefined { name, soft } => {
+            if !soft { fail undefined_fault(name) }
+            false
+        }
+        .None => false
+        .Bool { on } => on
+        .Int { n } => n != 0
+        .Float { text } => number_of(text)? != 0.0
+        .Str { s } => !s.is_empty()
+        .Seq { items, .. } => items.len() > 0
+        .Dict { keys, .. } => keys.len() > 0
+        .Loop { .. } => true
+    }
+}
+
+priv fn number_of(text: str) -> f64 fails { Fault } {
+    std.num.parse_f64(text) catch { _ => fail fault("cannot read the number $text") }
+}
+
+/// The text Python prints for a decimal number, or nothing when that needs rounding or an
+/// exponent, which this program leaves out.
+pub fn float_text(raw: str) -> Option<str> {
+    let b: [u8] = raw
+    let at: u64 = 0
+    if b.len() > 0 && b[0] == '-' { at = 1 }
+    let whole_from = at
+    while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+    let whole = at - whole_from
+    if whole == 0 || at >= b.len() || b[at] != '.' { return .None }
+    let frac_from = at + 1
+    at = frac_from
+    while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+    if at != b.len() || at == frac_from { return .None }
+    let end = at
+    while end > frac_from + 1 && b[end - 1] == '0' { end -= 1 }
+    let zero_whole = whole == 1 && b[whole_from] == '0'
+    if whole > 1 && b[whole_from] == '0' { return .None }
+    let digits = end - frac_from
+    if !zero_whole { digits += whole }
+    if digits > 15 { return .None }
+    if zero_whole && end - frac_from >= 5 && b[frac_from] == '0' && b[frac_from + 1] == '0' && b[frac_from + 2] == '0' && b[frac_from + 3] == '0' { return .None }
+    .Some(raw[0..end].clone())
+}
+
+/// Appends what `{{ v }}` prints: Python's `str(v)`.
+pub fn Value.print(v: Value, mut out: str) fails { Fault } {
+    match v {
+        .Undefined { name, soft } => {
+            if !soft { fail undefined_fault(name) }
+        }
+        .Str { s } => out.push(s)
+        _ => v.repr(mut out)?
+    }
+}
+
+pub fn Value.text(v: Value) -> str fails { Fault } {
+    let out: str = ""
+    v.print(mut out)?
+    out
+}
+
+/// Appends Python's `repr(v)`.
+pub fn Value.repr(v: Value, mut out: str) fails { Fault } {
+    match v {
+        .Undefined { name, .. } => fail undefined_fault(name)
+        .None => out.push("None")
+        .Bool { on } => out.push(if on { "True" } else { "False" })
+        .Int { n } => out.push_i64(n)
+        .Float { text } => out.push(text)
+        .Str { s } => str_repr(s, mut out)?
+        .Seq { items, shape } => {
+            if shape == Shape.View { fail fault("printing a Python view or range is not supported; add the list filter") }
+            out.push(if shape == Shape.Tuple { "(" } else { "[" })
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                items[i].repr(mut out)?
+            }
+            if shape == Shape.Tuple {
+                out.push(if items.len() == 1 { ",)" } else { ")" })
+            } else {
+                out.push("]")
+            }
+        }
+        .Dict { keys, values, raw } => {
+            if raw { fail fault("printing a whole raw dictionary is not supported; use jsonify") }
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                str_repr(keys[i], mut out)?
+                out.push(": ")
+                values[i].repr(mut out)?
+            }
+            out.push("}")
+        }
+        .Loop { .. } => fail fault("printing the loop variable is not supported")
+    }
+}
+
+priv fn push_hex_escape(mut out: str, lead: str, c: u64, width: u64) {
+    out.push(lead)
+    out.push_hex_u64(c, width)
+}
+
+priv fn str_repr(s: str, mut out: str) fails { Fault } {
+    let double = s.contains("'") && !s.contains("\"")
+    let quote = if double { "\"" } else { "'" }
+    out.push(quote)
+    for c in s.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '\'' && !double {
+            out.push("\\'")
+        } else if c < 32 || c == 127 {
+            push_hex_escape(mut out, "\\x", c.to_u64(), 2)
+        } else if c < 127 || std.text.is_alphanumeric(c) || (c > 160 && c < 256 && c != 173) {
+            out.push_scalar(c)
+        } else {
+            fail fault("printing a list or dictionary that holds this character is not supported: ${std.text.from_scalar(c)}")
+        }
+    }
+    out.push(quote)
+}
+
+/// Python's `==`.
+pub fn Value.same(a: Value, b: Value) -> bool fails { Fault } {
+    if a is .Undefined { name, .. } { fail undefined_fault(name) }
+    if b is .Undefined { name, .. } { fail undefined_fault(name) }
+    if a is .Loop { .. } || b is .Loop { .. } { fail fault("comparing the loop variable is not supported") }
+    if a is .Str { s } {
+        if b is .Str { s: t } { return s == t }
+        return false
+    }
+    if a is .None { return b is .None }
+    if a is .Seq { items: xs, shape: p } {
+        if b is .Seq { items: ys, shape: q } {
+            if p == Shape.View || q == Shape.View { fail fault("comparing a Python view or range is not supported") }
+            if p != q || xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !xs[i].same(ys[i])? { return false }
+            }
+            return true
+        }
+        return false
+    }
+    if a is .Dict { keys, values, .. } {
+        if b is .Dict { keys: other, .. } {
+            if keys.len() != other.len() { return false }
+            for i in 0..keys.len() {
+                if b.entry(keys[i]) is .Some(w) {
+                    if !values[i].same(w)? { return false }
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
+    }
+    let .Some(x) = a.whole() else { return a.same_float(b)? }
+    let .Some(y) = b.whole() else { return a.same_float(b)? }
+    x == y
+}
+
+priv fn same_float_side(v: Value) -> Option<f64> fails { Fault } {
+    match v {
+        .Float { text } => .Some(number_of(text)?)
+        .Int { n } => {
+            if n > 9007199254740992 || n < -9007199254740992 { fail fault("comparing a number this large is not supported") }
+            .Some(n.to_f64())
+        }
+        .Bool { on } => .Some(if on { 1.0 } else { 0.0 })
+        _ => .None
+    }
+}
+
+pub fn Value.same_float(a: Value, b: Value) -> bool fails { Fault } {
+    let .Some(x) = same_float_side(a)? else { return false }
+    let .Some(y) = same_float_side(b)? else { return false }
+    x == y
+}
+
+/// The integer in an int or a bool, which Python counts as an int.
+pub fn Value.whole(v: Value) -> Option<i64> {
+    match v {
+        .Int { n } => .Some(n)
+        .Bool { on } => .Some(if on { 1 } else { 0 })
+        _ => .None
+    }
+}
+
+/// Python's ordering for two strings or two numbers; anything else is refused.
+pub fn Value.order(a: Value, b: Value) -> Ordering fails { Fault } {
+    if a is .Undefined { name, .. } { fail undefined_fault(name) }
+    if b is .Undefined { name, .. } { fail undefined_fault(name) }
+    if a is .Str { s } {
+        if b is .Str { s: t } { return std.text.cmp(s, t) }
+    }
+    if a.whole() is .Some(x) {
+        if b.whole() is .Some(y) { return x.cmp(y) }
+    }
+    if same_float_side(a)? is .Some(x) {
+        if same_float_side(b)? is .Some(y) {
+            if x < y { return .Less }
+            if x > y { return .Greater }
+            return .Equal
+        }
+    }
+    fail fault("cannot order ${a.type_name()} and ${b.type_name()}")
+}
+
+/// Python's `x in v`.
+pub fn Value.holds(v: Value, x: Value) -> bool fails { Fault } {
+    if x is .Undefined { name, .. } { fail undefined_fault(name) }
+    match v {
+        .Undefined { name, .. } => fail undefined_fault(name)
+        .Str { s } => {
+            let .Str(part) = x else { fail fault("'in <string>' needs a string, not ${x.type_name()}") }
+            s.contains(part)
+        }
+        .Seq { items, .. } => {
+            for item in items {
+                if item.same(x)? { return true }
+            }
+            false
+        }
+        .Dict { .. } => {
+            if x is .Seq { .. } || x is .Dict { .. } { fail fault("a ${x.type_name()} cannot be a dictionary key") }
+            let .Str(key) = x else { return false }
+            v.entry(key) is .Some(_)
+        }
+        _ => fail fault("cannot look inside ${v.type_name()} with 'in'")
+    }
+}
+
+/// What a `for` loop or a list filter walks over.
+pub fn Value.elements(v: Value) -> Vec<Value> fails { Fault } {
+    match v {
+        .Seq { items, .. } => items.clone()
+        .Dict { keys, .. } => {
+            let out: Vec<Value> = []
+            for k in keys { out.push(text_value(k)) }
+            out
+        }
+        .Str { s } => {
+            let out: Vec<Value> = []
+            for c in s.chars() { out.push(Value.Str(std.text.from_scalar(c))) }
+            out
+        }
+        .Undefined { name, soft } => {
+            if !soft { fail undefined_fault(name) }
+            let none: Vec<Value> = []
+            none
+        }
+        _ => fail fault("cannot loop over ${v.type_name()}")
+    }
+}
+
+/// Reads one JSON value. A repeated key keeps its first place and its last value, as in Python.
+pub fn from_json(v: std.json.Value) -> Value fails { Fault } {
+    match v {
+        .Null => Value.None
+        .Bool { value } => Value.Bool(value)
+        .Str { value } => text_value(value)
+        .Number { value } => number_value(value.text)?
+        .List { items } => {
+            let out: Vec<Value> = []
+            for i in 0..items.len() { out.push(from_json(items.get(i))?) }
+            list_value(move out)
+        }
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let held: Vec<Value> = []
+            for i in 0..keys.len() {
+                dict_put(mut names, mut held, keys.get(i), from_json(values.get(i))?)
+            }
+            Value.Dict { keys: move names, values: move held, raw: true }
+        }
+    }
+}
+
+/// An int or float literal, as JSON or a template writes it.
+pub fn number_value(text: str) -> Value fails { Fault } {
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        let .Some(shown) = float_text(text) else { fail fault("the number $text is not supported; quote it as a string") }
+        return Value.Float(shown)
+    }
+    let n = std.num.parse_i64(text) catch { _ => fail fault("the number $text is too large; quote it as a string") }
+    Value.Int(n)
+}
+
+/// Python's `json.dumps(v, sort_keys=True, indent=indent)`; no `indent` writes one line.
+pub fn to_json(v: Value, indent: Option<u64>, depth: u64, mut out: str) fails { Fault } {
+    match v {
+        .None => out.push("null")
+        .Bool { on } => out.push(if on { "true" } else { "false" })
+        .Int { n } => out.push_i64(n)
+        .Float { text } => out.push(text)
+        .Str { s } => json_str(s, mut out)
+        .Seq { items, shape } => {
+            if shape == Shape.View { fail fault("a Python view or range cannot be written as JSON") }
+            if items.len() == 0 {
+                out.push("[]")
+                return
+            }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(if indent.is_some() { "," } else { ", " }) }
+                json_break(indent, depth + 1, mut out)
+                to_json(items[i], indent, depth + 1, mut out)?
+            }
+            json_break(indent, depth, mut out)
+            out.push("]")
+        }
+        .Dict { keys, values, .. } => {
+            if keys.len() == 0 {
+                out.push("{}")
+                return
+            }
+            let order: Vec<u64> = [i for i in 0..keys.len()]
+            order.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+            out.push("{")
+            for i in 0..order.len() {
+                if i > 0 { out.push(if indent.is_some() { "," } else { ", " }) }
+                json_break(indent, depth + 1, mut out)
+                json_str(keys[order[i]], mut out)
+                out.push(": ")
+                to_json(values[order[i]], indent, depth + 1, mut out)?
+            }
+            json_break(indent, depth, mut out)
+            out.push("}")
+        }
+        .Undefined { name, .. } => fail undefined_fault(name)
+        .Loop { .. } => fail fault("the loop variable cannot be written as JSON")
+    }
+}
+
+priv fn json_break(indent: Option<u64>, depth: u64, mut out: str) {
+    if indent is .Some(width) {
+        out.push("\n")
+        for _ in 0..(width * depth) { out.push(" ") }
+    }
+}
+
+priv fn json_str(s: str, mut out: str) {
+    out.push("\"")
+    for c in s.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == 8 {
+            out.push("\\b")
+        } else if c == 12 {
+            out.push("\\f")
+        } else if c >= 32 && c < 127 {
+            out.push_scalar(c)
+        } else if c == 127 {
+            out.push_scalar(c)
+        } else if c < 65536 {
+            push_hex_escape(mut out, "\\u", c.to_u64(), 4)
+        } else {
+            let rest = c.to_u64() - 65536
+            push_hex_escape(mut out, "\\u", 55296 + (rest >> 10), 4)
+            push_hex_escape(mut out, "\\u", 56320 + (rest & 1023), 4)
+        }
+    }
+    out.push("\"")
+}

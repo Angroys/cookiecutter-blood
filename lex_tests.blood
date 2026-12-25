@@ -1,0 +1,51 @@
+namespace cutter
+
+/// The tokens of `src`, one letter for each kind before its text.
+priv fn seen(src: str, trim: Trim) -> str fails { Fault } {
+    let out: str = ""
+    for t in tokenize(src, trim)? {
+        if t.kind != Kind.End { out.push("${t.kind}<${t.text}>") }
+    }
+    out.replace("Kind.", "")
+}
+
+test "tags, strings and operators split" {
+    assert seen("a{{ x.y|f('b') }}c", Trim {})? == "Text<a>PrintBegin<{{>Name<x>Op<.>Name<y>Op<|>Name<f>Op<(>Str<b>Op<)>PrintEnd<}}>Text<c>"
+}
+
+test "a closing brace inside a dictionary does not end the tag" {
+    assert seen("{{ {'a':1}['a']}}", Trim {})?.contains("Op<}>Op<[>Str<a>Op<]>PrintEnd<}}>")
+}
+
+test "minus signs strip the text around a tag" {
+    assert seen("a \n {{- x -}} \n b", Trim {})? == "Text<a>PrintBegin<{{>Name<x>PrintEnd<-}}>Text<b>"
+    assert seen("a {#- note -#} b", Trim {})? == "Text<a>Text<b>"
+}
+
+test "trim_blocks and lstrip_blocks" {
+    let both = Trim { blocks: true, lstrip: true }
+    assert seen("x\n  {% y %}\nz", both)? == "Text<x\n>BlockBegin<{%>Name<y>BlockEnd<%}>Text<z>"
+    assert seen("x\n  {%+ y +%}\nz", both)? == "Text<x\n  >BlockBegin<{%>Name<y>BlockEnd<+%}>Text<\nz>"
+    assert seen("x\n  {{ y }}\nz", both)? == "Text<x\n  >PrintBegin<{{>Name<y>PrintEnd<}}>Text<\nz>"
+}
+
+test "raw blocks keep their tags as text" {
+    assert seen("{% raw %}{{ a }}{% b %}{% endraw %}!", Trim {})? == "Text<{{ a }}{% b %}>Text<!>"
+    assert seen("{%- raw -%}  {{ a }}  {%- endraw -%}  !", Trim {})? == "Text<{{ a }}>Text<!>"
+}
+
+test "line endings become newlines" {
+    assert seen("a\r\nb\rc", Trim {})? == "Text<a\nb\nc>"
+}
+
+test "broken tags name their line" {
+    for src in ["x\n{{ a", "x\n{% raw %}", "x\n{# a", "x\n{{ 'a }}", "x\n{{ a) }}", "x\n{{ 1e5 }}", "x\n{{ a ? b }}"] {
+        let line = try {
+            let _ = tokenize(src, Trim {})?
+            0
+        } catch {
+            Fault { line, .. } => line
+        }
+        assert line == 2
+    }
+}

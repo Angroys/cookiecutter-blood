@@ -1,0 +1,6 @@
+Package {
+    name: "cutter"
+    version: "0.1.0"
+    entry: "cutter.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+}

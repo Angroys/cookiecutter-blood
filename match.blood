@@ -1,0 +1,69 @@
+/// Python's `fnmatch`, which `_copy_without_render` uses.
+namespace cutter
+
+/// Whether the set that starts after `[` at `at` holds `c`, and where it ends; nothing when the
+/// bracket is never closed.
+priv fn set_match(p: [u8], at: u64, c: u32) -> Option<(bool, u64)> fails { Fault } {
+    let i = at
+    let negated = i < p.len() && p[i] == '!'
+    if negated { i += 1 }
+    let first = i
+    let hit = false
+    loop {
+        if i >= p.len() { return .None }
+        if p[i] == ']' && i > first { break }
+        if p[i] >= 128 || p[i] == '\\' { fail fault("this set in a _copy_without_render pattern is not supported") }
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            if c >= p[i] && c <= p[i + 2] { hit = true }
+            i += 3
+        } else {
+            if c == p[i] { hit = true }
+            i += 1
+        }
+    }
+    .Some((hit != negated, i + 1))
+}
+
+/// Whether `name` matches `pattern`; `*` also crosses `/`.
+pub fn name_matches(name: str, pattern: str) -> bool fails { Fault } {
+    let p: [u8] = pattern
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while i < name.len() {
+        let d = std.text.decode_char(name, i)
+        let next: Option<u64> = .None
+        if j < p.len() {
+            if p[j] == '*' {
+                star = .Some((j, i))
+                j += 1
+                continue
+            }
+            if p[j] == '?' {
+                next = .Some(j + 1)
+            } else {
+                let set: Option<(bool, u64)> = .None
+                if p[j] == '[' { set = set_match(p, j + 1, d.c)? }
+                if set is .Some(s) {
+                    if s.0 { next = .Some(s.1) }
+                } else {
+                    let q = std.text.decode_char(pattern, j)
+                    if q.c == d.c { next = .Some(j + q.len) }
+                }
+            }
+        }
+        if next is .Some(to) {
+            i += d.len
+            j = to
+        } else if star is .Some(back) {
+            let from = back.1 + std.text.decode_char(name, back.1).len
+            star = .Some((back.0, from))
+            i = from
+            j = back.0 + 1
+        } else {
+            return false
+        }
+    }
+    while j < p.len() && p[j] == '*' { j += 1 }
+    j == p.len()
+}

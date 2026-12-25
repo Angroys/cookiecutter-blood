@@ -1,0 +1,81 @@
+/// Runs the scripts in a template's `hooks` folder. Only called when the user asks for it.
+namespace cutter
+
+/// The hook scripts called `name`, whatever their extension.
+pub fn find_hooks(repo: str, name: str) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<str> = []
+    let dir = std.path.join(repo, "hooks")
+    let list = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .NotDir { return out }
+            fail fault("cannot read '$dir': $kind")
+        }
+    }
+    for e in list {
+        let ext = extension(e.name)
+        let stem = if ext.is_empty() { e.name.clone() } else { e.name[0..e.name.len() - ext.len() - 1].clone() }
+        if stem == name && !e.name.ends_with("~") { out.push(std.path.join(dir, e.name)) }
+    }
+    out
+}
+
+/// Makes a private folder for one script.
+priv fn private_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    for i in 0u64..100 {
+        let dir = std.path.join(base, "cookiecutter-blood-${std.sys.Process.pid()}-$i")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .Exists) { fail fault("cannot make a folder in '$base': $kind") }
+                false
+            }
+        }
+        if made { return dir }
+    }
+    fail fault("cannot make a folder in '$base'")
+}
+
+/// Renders the scripts called `name` and runs each one in `project`.
+pub fn run_hooks(repo: str, name: str, project: str, mut env: Env) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    for script in find_hooks(repo, name)? {
+        let .Some(real) = inside(env.root, script)? else { fail fault("the hook '$script' leads nowhere") }
+        let src = std.sys.Fs.read_text(real) catch {
+            std.sys.IoError { kind, .. } => fail fault("cannot read '$script': $kind")
+            std.Malformed { .. } => fail fault("'$script' is not UTF-8 text")
+        }
+        let text: str = ""
+        run_text(src, mut env, mut text) catch { Fault { msg, line } => fail fault("$script:$line: $msg") }
+        let dir = private_dir()?
+        defer remove_quiet(dir)
+        run_script(std.path.join(dir, if extension(script).is_empty() { name.clone() } else { "$name.${extension(script)}" }), text, project)?
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn write_script(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.set_file_mode(fd, 448)?
+}
+
+priv fn run_script(path: str, text: str, project: str) needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let output = try {
+        write_script(path, text)?
+        let cmd = if path.ends_with(".py") { std.sys.command("python3") } else { std.sys.command(path) }
+        if path.ends_with(".py") { cmd.args.push(path.clone()) }
+        cmd.cwd = project.clone()
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail fault("the hook script did not start: $kind; it may be empty or miss its #! line")
+    }
+    if !(output.status == std.sys.Exit.Code { code: 0 }) { fail fault("the hook script failed: ${output.status}") }
+}
