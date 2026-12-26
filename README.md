@@ -1,8 +1,6 @@
-# cookiecutter-blood
+# cookiecutter-blood: a Cookiecutter alternative in Blood for local project templates
 
-Creates a project from a local [Cookiecutter](https://github.com/cookiecutter/cookiecutter) template folder.
-It is a rewrite in [Blood](https://github.com/anomalyco/blood) of the part of Cookiecutter that most
-templates need, as one program of about 1 MB with no Python.
+cookiecutter-blood is a rewrite in [Blood](https://github.com/anomalyco/blood) of the core part of [Cookiecutter](https://github.com/cookiecutter/cookiecutter) that creates projects from local template folders as one program of about 1 MB with no Python. It stops with a file and line message on anything unsupported instead of guessing, and it is not a full copy of Cookiecutter yet. Blood is pre-alpha, this version was written for Blood 0.0.23 so later versions may not build it, and the project is not affiliated with Cookiecutter or its authors.
 
 Anything it does not support stops the run with a message that names the file and line. It does not
 print a guess.
@@ -12,6 +10,8 @@ print a guess.
 
 > **Not a full copy yet.** This first version does part of what Cookiecutter does. The goal is an exact copy, and the missing parts
 > are listed below.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build and test
 
@@ -98,3 +98,17 @@ this rewrite also uses. The list of binary file types comes from
 [LICENSE](LICENSE). The template language follows the behaviour of
 [Jinja2](https://github.com/pallets/jinja) and the `slugify` filter that of
 [python-slugify](https://github.com/un33k/python-slugify); no code was copied from them.
+
+## Questions
+
+### Can cookiecutter-blood replace Cookiecutter?
+
+Only for local template folders that stay within the supported Jinja2 subset, and note that it is a first version built for pre-alpha Blood 0.0.23 with Windows and Linux untested. It does not support templates from Git, URLs, or zip files, config or replay files, `pre_prompt` hooks, or Jinja2 features like `extends`, `block`, `macro`, `import`, `uuid4()`, and decimal arithmetic. Hooks are also off by default unless `--accept-hooks=yes` or `--accept-hooks=ask` is passed.
+
+### How does cookiecutter-blood compare to Cookiecutter in speed and memory?
+
+In approximate 5-run medians measured by this project on an Apple silicon Mac against Cookiecutter 2.7.1 on Python 3.12, rendering a small template took under 0.01 s and 2.7 MB of peak memory versus 0.31 s and 48.2 MB. Rendering 300 files with a 20-step loop in each took 0.05 s and 2.8 MB versus 1.93 s and 51.4 MB, producing the same files.
+
+### How does cookiecutter-blood handle Cookiecutter hooks and output paths?
+
+Unlike Cookiecutter, it leaves template hooks off by default and only runs them with `--accept-hooks=yes` or after confirmation with `--accept-hooks=ask`, with empty standard input. It also refuses to write outside the output folder via absolute paths, `..`, or links inside an existing project, and requires links in a template to stay inside the template.
